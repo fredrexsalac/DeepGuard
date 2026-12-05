@@ -62,6 +62,7 @@ _w8.zip
 *.apk
 *.aab
 assets/models/*.keras
+deepfake.ipynb
 
 # ── Tool / editor state, regenerable and not part of the source ──────────────
 .qoder/
