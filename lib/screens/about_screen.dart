@@ -47,7 +47,7 @@ class AboutScreen extends StatelessWidget {
                 'DeepGuard is a mobile deepfake detection application designed '
                 'to analyze images and videos and classify submitted media as '
                 'either REAL or A.I. All inference runs locally on your device '
-                'using a Hybrid CNN–RNN model deployed with TensorFlow Lite.',
+                'using TensorFlow Lite.',
                 palette,
               ),
               _capabilitiesCard(palette),
@@ -145,7 +145,7 @@ class AboutScreen extends StatelessWidget {
           ),
           const SizedBox(height: 6),
           Text(
-            'A Hybrid CNN–RNN for Media Deepfake Detection',
+            'Mobile Media Authenticity & Deepfake Detection App',
             textAlign: TextAlign.center,
             style: TextStyle(
               color: palette.primaryText,
@@ -351,7 +351,7 @@ class AboutScreen extends StatelessWidget {
           ),
           _bullet(
             Icons.info_outline_rounded,
-            'Provenance metadata is supplementary context only and never overrides the Hybrid CNN–RNN classification.',
+            'Provenance metadata is supplementary context only and never overrides the on-device model classification.',
             palette,
           ),
         ],
