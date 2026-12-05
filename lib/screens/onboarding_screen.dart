@@ -33,9 +33,9 @@ const List<_OnboardingSlideData> _kPages = [
   ),
   _OnboardingSlideData(
     stepLabel: 'Transparent Analysis',
-    headline: 'Clear REAL & A.I. Results',
+    headline: 'Clear AUTHENTIC & MANIPULATED Results',
     body:
-        'Follow real-time facial and frame analysis stages and review clear REAL or A.I. verdicts with Grad-CAM visual explanations.',
+        'Follow real-time facial and frame analysis stages and review clear AUTHENTIC or MANIPULATED verdicts with Grad-CAM visual explanations.',
   ),
 ];
 
@@ -57,27 +57,32 @@ class _SplashScreenState extends State<SplashScreen>
   late final Animation<double> _scale;
   late final Animation<double> _scanSweep;
   late final Animation<double> _ringPulse;
+  late final Animation<double> _textReveal;
 
   @override
   void initState() {
     super.initState();
     _controller = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 1450),
+      duration: const Duration(milliseconds: 1850),
     );
-    _scale = Tween<double>(begin: 0.90, end: 1.0).animate(
+    _scale = Tween<double>(begin: 0.82, end: 1.0).animate(
       CurvedAnimation(
         parent: _controller,
-        curve: const Interval(0.0, 0.55, curve: Curves.easeOutCubic),
+        curve: const Interval(0.0, 0.50, curve: Curves.easeOutBack),
       ),
     );
     _scanSweep = CurvedAnimation(
       parent: _controller,
-      curve: const Interval(0.12, 0.85, curve: Curves.easeInOutCubic),
+      curve: const Interval(0.15, 0.86, curve: Curves.easeInOutCubic),
     );
     _ringPulse = CurvedAnimation(
       parent: _controller,
-      curve: const Interval(0.0, 0.90, curve: Curves.easeOut),
+      curve: const Interval(0.0, 0.92, curve: Curves.easeOutCubic),
+    );
+    _textReveal = CurvedAnimation(
+      parent: _controller,
+      curve: const Interval(0.28, 0.72, curve: Curves.easeOutCubic),
     );
     _controller.addStatusListener((status) {
       if (status == AnimationStatus.completed && mounted) {
@@ -105,8 +110,8 @@ class _SplashScreenState extends State<SplashScreen>
           final sweep = reduceMotion ? 0.5 : _scanSweep.value;
           final pulse = reduceMotion ? 1.0 : _ringPulse.value;
           return SizedBox(
-            width: 148,
-            height: 148,
+            width: 176,
+            height: 176,
             child: CustomPaint(
               painter: _SplashReticlePainter(
                 progress: pulse,
@@ -170,27 +175,45 @@ class _SplashScreenState extends State<SplashScreen>
               children: [
                 emblem,
                 const SizedBox(height: 24),
-                Semantics(
-                  header: true,
-                  child: Text(
-                    'DEEPGUARD',
-                    style: TextStyle(
-                      color: palette.textPrimary,
-                      fontSize: 28,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 2.5,
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  'AI-Powered Deepfake Detection',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    color: palette.primaryText,
-                    fontSize: 15,
-                    fontWeight: FontWeight.w600,
-                    letterSpacing: 0.3,
+                AnimatedBuilder(
+                  animation: _controller,
+                  builder: (context, child) {
+                    final reveal = reduceMotion ? 1.0 : _textReveal.value;
+                    return Opacity(
+                      opacity: reveal,
+                      child: Transform.translate(
+                        offset: Offset(0, (1.0 - reveal) * 14.0),
+                        child: child,
+                      ),
+                    );
+                  },
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Semantics(
+                        header: true,
+                        child: Text(
+                          'DEEPGUARD',
+                          style: TextStyle(
+                            color: palette.textPrimary,
+                            fontSize: 28,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 3.0,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        'AI-Powered Deepfake Detection',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          color: palette.primaryText,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 1.4,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ],
@@ -220,34 +243,91 @@ class _SplashReticlePainter extends CustomPainter {
     final center = Offset(size.width / 2, size.height / 2);
     final outerRadius = (size.width / 2) - 4;
 
-    // Subtle pulsing radar ring
+    // Expanding cyber-shockwave pulse ring
     final ringPaint = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.6
-      ..color = primaryColor.withValues(alpha: (0.45 * (1.0 - progress * 0.45)).clamp(0.1, 0.5));
-    canvas.drawCircle(center, outerRadius * (0.88 + 0.12 * progress), ringPaint);
+      ..strokeWidth = 1.8
+      ..color = primaryColor.withValues(
+        alpha: (0.55 * (1.0 - progress * 0.65)).clamp(0.08, 0.55),
+      );
+    canvas.drawCircle(center, outerRadius * (0.72 + 0.28 * progress), ringPaint);
 
-    // Rotating dashed forensic arc
+    // 12 orbital HUD tick marks
+    final tickPaint = Paint()
+      ..strokeWidth = 1.5
+      ..strokeCap = StrokeCap.round
+      ..color = primaryColor.withValues(alpha: 0.45);
+    for (var i = 0; i < 12; i++) {
+      final a = (i * math.pi / 6) + scanProgress * math.pi * 0.35;
+      final rIn = outerRadius - (i % 3 == 0 ? 10.0 : 6.0);
+      final rOut = outerRadius - 2.0;
+      canvas.drawLine(
+        center + Offset(math.cos(a) * rIn, math.sin(a) * rIn),
+        center + Offset(math.cos(a) * rOut, math.sin(a) * rOut),
+        tickPaint,
+      );
+    }
+
+    // Outer clockwise segmented forensic arc
     final arcPaint = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.2
+      ..strokeWidth = 2.4
       ..strokeCap = StrokeCap.round
-      ..color = accentColor.withValues(alpha: 0.78);
-    final startAngle = scanProgress * math.pi * 1.2;
+      ..color = accentColor.withValues(alpha: 0.85);
+    final startAngle = scanProgress * math.pi * 1.5;
     canvas.drawArc(
-      Rect.fromCircle(center: center, radius: outerRadius - 6),
+      Rect.fromCircle(center: center, radius: outerRadius - 10),
       startAngle,
       math.pi * 0.55,
       false,
       arcPaint,
     );
     canvas.drawArc(
-      Rect.fromCircle(center: center, radius: outerRadius - 6),
+      Rect.fromCircle(center: center, radius: outerRadius - 10),
       startAngle + math.pi,
       math.pi * 0.55,
       false,
       arcPaint,
     );
+
+    // Inner counter-rotating telemetry ring
+    final innerArcPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.6
+      ..strokeCap = StrokeCap.round
+      ..color = primaryColor.withValues(alpha: 0.65);
+    final innerAngle = -scanProgress * math.pi * 2.0;
+    for (var k = 0; k < 3; k++) {
+      canvas.drawArc(
+        Rect.fromCircle(center: center, radius: outerRadius - 18),
+        innerAngle + k * (math.pi * 2 / 3),
+        math.pi * 0.32,
+        false,
+        innerArcPaint,
+      );
+    }
+
+    // Corner lock-on reticle snapping inward around the logo
+    final snap = Curves.easeOutBack.transform(progress.clamp(0.0, 1.0));
+    final bracketHalf = 66.0 - 8.0 * snap;
+    final rect = Rect.fromCenter(
+      center: center,
+      width: bracketHalf * 2,
+      height: bracketHalf * 2,
+    );
+    final bPaint = Paint()
+      ..color = accentColor.withValues(alpha: 0.9)
+      ..strokeWidth = 2.4
+      ..strokeCap = StrokeCap.round;
+    const len = 12.0;
+    canvas.drawLine(rect.topLeft, rect.topLeft + const Offset(len, 0), bPaint);
+    canvas.drawLine(rect.topLeft, rect.topLeft + const Offset(0, len), bPaint);
+    canvas.drawLine(rect.topRight, rect.topRight + const Offset(-len, 0), bPaint);
+    canvas.drawLine(rect.topRight, rect.topRight + const Offset(0, len), bPaint);
+    canvas.drawLine(rect.bottomLeft, rect.bottomLeft + const Offset(len, 0), bPaint);
+    canvas.drawLine(rect.bottomLeft, rect.bottomLeft + const Offset(0, -len), bPaint);
+    canvas.drawLine(rect.bottomRight, rect.bottomRight + const Offset(-len, 0), bPaint);
+    canvas.drawLine(rect.bottomRight, rect.bottomRight + const Offset(0, -len), bPaint);
   }
 
   @override
@@ -318,7 +398,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
     // automated test pumpAndSettle().
     _slideAnimController = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 1650),
+      duration: const Duration(milliseconds: 2000),
     )..forward();
   }
 
@@ -545,15 +625,27 @@ class _ForensicOnboardingHero extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      width: 172,
-      height: 172,
+      width: 188,
+      height: 188,
       decoration: BoxDecoration(
         shape: BoxShape.circle,
-        color: palette.processingContainer,
+        gradient: RadialGradient(
+          colors: [
+            palette.brandNavy.withValues(alpha: 0.96),
+            palette.processingContainer,
+          ],
+        ),
         border: Border.all(
-          color: palette.primary.withValues(alpha: 0.35),
+          color: palette.accent.withValues(alpha: 0.55),
           width: 2,
         ),
+        boxShadow: [
+          BoxShadow(
+            color: palette.accent.withValues(alpha: 0.18),
+            blurRadius: 20,
+            spreadRadius: 1,
+          ),
+        ],
       ),
       child: ClipOval(
         child: CustomPaint(
@@ -584,16 +676,37 @@ class _OnboardingHeroPainter extends CustomPainter {
     final cx = size.width / 2;
     final cy = size.height / 2;
 
-    // Subtle forensic grid lines
+    // Cyber-forensic coordinate grid + rotating orbital HUD arc
     final gridPaint = Paint()
-      ..color = palette.primary.withValues(alpha: 0.10)
+      ..color = palette.accent.withValues(alpha: 0.12)
       ..strokeWidth = 1.0;
-    for (double x = 24; x < size.width; x += 24) {
+    for (double x = 22; x < size.width; x += 22) {
       canvas.drawLine(Offset(x, 0), Offset(x, size.height), gridPaint);
     }
-    for (double y = 24; y < size.height; y += 24) {
+    for (double y = 22; y < size.height; y += 22) {
       canvas.drawLine(Offset(0, y), Offset(size.width, y), gridPaint);
     }
+
+    final hudArc = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.8
+      ..strokeCap = StrokeCap.round
+      ..color = palette.accent.withValues(alpha: 0.55);
+    final spin = progress * math.pi * 1.4;
+    canvas.drawArc(
+      Rect.fromCircle(center: Offset(cx, cy), radius: (size.width / 2) - 8),
+      spin,
+      math.pi * 0.45,
+      false,
+      hudArc,
+    );
+    canvas.drawArc(
+      Rect.fromCircle(center: Offset(cx, cy), radius: (size.width / 2) - 8),
+      spin + math.pi,
+      math.pi * 0.45,
+      false,
+      hudArc,
+    );
 
     if (slideIndex == 0) {
       _paintFaceScan(canvas, size, cx, cy);
@@ -604,145 +717,226 @@ class _OnboardingHeroPainter extends CustomPainter {
     }
   }
 
-  /// Slide 1: Portrait face mesh + locking corner brackets + cyan laser sweep.
+  /// Slide 1: 3D-style biometric face mesh + triangulation + dual cyan laser scan.
   void _paintFaceScan(Canvas canvas, Size size, double cx, double cy) {
-    // Portrait head + shoulders silhouette
     final facePaint = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.6
-      ..color = palette.primaryText;
-    canvas.drawCircle(Offset(cx, cy - 10), 26, facePaint);
+      ..strokeWidth = 2.4
+      ..color = Colors.white.withValues(alpha: 0.9);
+    canvas.drawCircle(Offset(cx, cy - 10), 28, facePaint);
     final shoulderPath = Path()
-      ..moveTo(cx - 34, cy + 44)
-      ..quadraticBezierTo(cx, cy + 16, cx + 34, cy + 44);
+      ..moveTo(cx - 36, cy + 46)
+      ..quadraticBezierTo(cx, cy + 16, cx + 36, cy + 46);
     canvas.drawPath(shoulderPath, facePaint);
 
-    // Biometric landmark dots
-    final dotPaint = Paint()..color = palette.accent;
-    for (final pt in [
-      Offset(cx - 10, cy - 14),
-      Offset(cx + 10, cy - 14),
-      Offset(cx, cy - 5),
-      Offset(cx - 8, cy + 5),
-      Offset(cx + 8, cy + 5),
-    ]) {
-      canvas.drawCircle(pt, 2.3, dotPaint);
+    // Biometric landmark nodes + wireframe triangulation
+    final nodes = [
+      Offset(cx - 11, cy - 16), // left eye
+      Offset(cx + 11, cy - 16), // right eye
+      Offset(cx, cy - 5), // nose bridge
+      Offset(cx - 9, cy + 6), // left mouth
+      Offset(cx + 9, cy + 6), // right mouth
+      Offset(cx, cy + 14), // chin
+    ];
+    final meshPaint = Paint()
+      ..color = palette.accent.withValues(alpha: 0.52)
+      ..strokeWidth = 1.2;
+    const edges = [
+      [0, 1],
+      [0, 2],
+      [1, 2],
+      [2, 3],
+      [2, 4],
+      [3, 4],
+      [3, 5],
+      [4, 5],
+      [0, 3],
+      [1, 4],
+    ];
+    for (final e in edges) {
+      canvas.drawLine(nodes[e[0]], nodes[e[1]], meshPaint);
     }
 
-    // Animated corner reticle locking onto face
-    final lock = Curves.easeOutBack.transform(progress.clamp(0.0, 1.0));
-    final half = 48.0 - 6.0 * lock;
-    final box = Rect.fromCenter(center: Offset(cx, cy + 4), width: half * 2, height: half * 2);
-    _drawCornerBrackets(canvas, box, palette.accent, 14, 2.8);
+    final pulse = 0.65 + 0.35 * math.sin(progress * math.pi * 4);
+    for (final pt in nodes) {
+      canvas.drawCircle(
+        pt,
+        4.2 * pulse,
+        Paint()..color = palette.accent.withValues(alpha: 0.25),
+      );
+      canvas.drawCircle(pt, 2.3, Paint()..color = palette.accent);
+    }
 
-    // Cyan horizontal scan beam sweeping down and back
+    // Locking corner reticle
+    final lock = Curves.easeOutBack.transform(progress.clamp(0.0, 1.0));
+    final half = 54.0 - 7.0 * lock;
+    final box = Rect.fromCenter(
+      center: Offset(cx, cy + 2),
+      width: half * 2,
+      height: half * 2,
+    );
+    _drawCornerBrackets(canvas, box, palette.accent, 14, 2.6);
+
+    // Glowing cyan laser scan beam
     final wave = 0.5 - 0.5 * math.cos(progress * math.pi * 2);
     final beamY = box.top + box.height * wave;
-    final beamPaint = Paint()
-      ..color = palette.accent.withValues(alpha: 0.9)
-      ..strokeWidth = 2.2;
-    canvas.drawLine(Offset(box.left + 4, beamY), Offset(box.right - 4, beamY), beamPaint);
+    final glowRect = Rect.fromLTWH(box.left + 3, beamY - 10, box.width - 6, 20);
+    canvas.drawRect(
+      glowRect,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            palette.accent.withValues(alpha: 0.0),
+            palette.accent.withValues(alpha: 0.40),
+            palette.accent.withValues(alpha: 0.0),
+          ],
+        ).createShader(glowRect),
+    );
+    canvas.drawLine(
+      Offset(box.left + 4, beamY),
+      Offset(box.right - 4, beamY),
+      Paint()
+        ..color = palette.accent
+        ..strokeWidth = 2.2,
+    );
   }
 
-  /// Slide 2: Multi-frame video filmstrip + active frame highlight.
+  /// Slide 2: Multi-frame temporal sequence stack + traveling neural waveform.
   void _paintMediaFrames(Canvas canvas, Size size, double cx, double cy) {
     final shift = (1.0 - Curves.easeOutCubic.transform(progress)) * 18.0;
     final activeIdx = ((progress * 3).floor()).clamp(0, 2);
 
     for (var i = 0; i < 3; i++) {
-      final offset = (i - 1) * 38.0 + shift * (i - 1) * 0.4;
+      final offset = (i - 1) * 40.0 + shift * (i - 1) * 0.4;
       final isActive = i == activeIdx;
-      final cardRect = RRect.fromRectAndRadius(
-        Rect.fromCenter(
-          center: Offset(cx + offset, cy + (isActive ? -6 : 4)),
-          width: isActive ? 54 : 44,
-          height: isActive ? 68 : 56,
-        ),
-        const Radius.circular(8),
+      final rect = Rect.fromCenter(
+        center: Offset(cx + offset, cy + (isActive ? -10 : 0)),
+        width: isActive ? 56 : 44,
+        height: isActive ? 70 : 56,
       );
+      final cardRect = RRect.fromRectAndRadius(rect, const Radius.circular(8));
       canvas.drawRRect(
         cardRect,
-        Paint()..color = palette.surface.withValues(alpha: isActive ? 0.96 : 0.72),
+        Paint()
+          ..color = const Color(0xFF0F172A).withValues(alpha: isActive ? 0.98 : 0.72),
       );
       canvas.drawRRect(
         cardRect,
         Paint()
           ..style = PaintingStyle.stroke
           ..strokeWidth = isActive ? 2.4 : 1.4
-          ..color = isActive ? palette.accent : palette.primary.withValues(alpha: 0.45),
+          ..color = isActive
+              ? palette.accent
+              : palette.primary.withValues(alpha: 0.48),
       );
 
-      // Mini face icon inside each frame
+      // Mini biometric target inside each frame
       canvas.drawCircle(
-        Offset(cx + offset, cy + (isActive ? -12 : 0)),
-        isActive ? 9 : 7,
+        Offset(cx + offset, cy + (isActive ? -14 : -2)),
+        isActive ? 10 : 7,
         Paint()
           ..style = PaintingStyle.stroke
           ..strokeWidth = 1.8
-          ..color = isActive ? palette.primaryText : palette.textMuted,
+          ..color = isActive ? palette.accent : Colors.white70,
       );
+      if (isActive) {
+        _drawCornerBrackets(canvas, rect.deflate(6), palette.accent, 7, 1.8);
+      }
     }
 
-    // Play/frame indicator pill at bottom
-    final pillRect = RRect.fromRectAndRadius(
-      Rect.fromCenter(center: Offset(cx, cy + 48), width: 64, height: 14),
-      const Radius.circular(7),
-    );
-    canvas.drawRRect(pillRect, Paint()..color = palette.brandNavy);
-    final fillW = 14.0 + 44.0 * progress;
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-        Rect.fromLTWH(cx - 29, cy + 44, fillW, 6),
-        const Radius.circular(3),
-      ),
-      Paint()..color = palette.accent,
+    // Traveling neural-temporal waveform trace below frames
+    final wavePath = Path();
+    const waveW = 108.0;
+    final startX = cx - waveW / 2;
+    final baseY = cy + 44.0;
+    for (var i = 0; i <= 36; i++) {
+      final t = i / 36.0;
+      final x = startX + t * waveW;
+      final amp = 7.0 * math.sin((t * 4.0 - progress * 3.0) * math.pi);
+      final y = baseY + amp;
+      if (i == 0) {
+        wavePath.moveTo(x, y);
+      } else {
+        wavePath.lineTo(x, y);
+      }
+    }
+    canvas.drawPath(
+      wavePath,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.2
+        ..strokeCap = StrokeCap.round
+        ..color = palette.accent,
     );
   }
 
-  /// Slide 3: Grad-CAM thermal focus glow + REAL / A.I. verification badge.
+  /// Slide 3: Grad-CAM multi-hotspot thermal glow + AUTHENTIC / MANIPULATED verdict.
   void _paintGradCamVerdict(Canvas canvas, Size size, double cx, double cy) {
     final frameRect = RRect.fromRectAndRadius(
-      Rect.fromCenter(center: Offset(cx, cy - 6), width: 82, height: 82),
+      Rect.fromCenter(center: Offset(cx, cy - 8), width: 88, height: 88),
       const Radius.circular(14),
     );
-    canvas.drawRRect(frameRect, Paint()..color = palette.brandNavy);
+    canvas.drawRRect(frameRect, Paint()..color = const Color(0xFF0B1220));
+    canvas.drawRRect(
+      frameRect,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.6
+        ..color = palette.accent.withValues(alpha: 0.5),
+    );
 
-    // Animated Grad-CAM thermal heatmap blobs inside the frame
     final pulse = Curves.easeOut.transform(progress);
-    final heatCenter = Offset(cx - 4, cy - 12);
-    final heatPaint = Paint()
-      ..shader = RadialGradient(
-        colors: [
-          const Color(0xFFFF1744).withValues(alpha: 0.78 * pulse),
-          const Color(0xFFFFFF00).withValues(alpha: 0.55 * pulse),
-          const Color(0xFF00E5FF).withValues(alpha: 0.28 * pulse),
-          Colors.transparent,
-        ],
-        stops: const [0.0, 0.38, 0.72, 1.0],
-      ).createShader(Rect.fromCircle(center: heatCenter, radius: 34));
-    canvas.drawCircle(heatCenter, 34 * (0.65 + 0.35 * pulse), heatPaint);
+    for (final spot in [
+      (Offset(cx - 8, cy - 16), 34.0),
+      (Offset(cx + 12, cy - 2), 24.0),
+    ]) {
+      final center = spot.$1;
+      final radius = spot.$2 * (0.68 + 0.32 * pulse);
+      canvas.drawCircle(
+        center,
+        radius,
+        Paint()
+          ..shader = RadialGradient(
+            colors: [
+              const Color(0xFFFF1744).withValues(alpha: 0.80 * pulse),
+              const Color(0xFFFFFF00).withValues(alpha: 0.56 * pulse),
+              const Color(0xFF00E5FF).withValues(alpha: 0.28 * pulse),
+              Colors.transparent,
+            ],
+            stops: const [0.0, 0.36, 0.72, 1.0],
+          ).createShader(Rect.fromCircle(center: center, radius: radius)),
+      );
+    }
 
-    // Face outline over heatmap
     canvas.drawCircle(
-      Offset(cx, cy - 10),
-      20,
+      Offset(cx, cy - 12),
+      21,
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = 2.0
-        ..color = Colors.white.withValues(alpha: 0.85),
+        ..color = Colors.white.withValues(alpha: 0.88),
     );
 
-    // Split REAL / A.I. badge below frame
-    final realPill = RRect.fromRectAndRadius(
-      Rect.fromCenter(center: Offset(cx - 22, cy + 48), width: 38, height: 18),
+    // Neural trace lines down to verdict pills
+    final tracePaint = Paint()
+      ..color = palette.accent.withValues(alpha: 0.75)
+      ..strokeWidth = 1.6;
+    canvas.drawLine(Offset(cx, cy + 36), Offset(cx - 24, cy + 44), tracePaint);
+    canvas.drawLine(Offset(cx, cy + 36), Offset(cx + 24, cy + 44), tracePaint);
+
+    // Split AUTHENTIC / MANIPULATED verdict pills
+    final authPill = RRect.fromRectAndRadius(
+      Rect.fromCenter(center: Offset(cx - 24, cy + 52), width: 40, height: 18),
       const Radius.circular(9),
     );
-    final aiPill = RRect.fromRectAndRadius(
-      Rect.fromCenter(center: Offset(cx + 22, cy + 48), width: 38, height: 18),
+    final manipPill = RRect.fromRectAndRadius(
+      Rect.fromCenter(center: Offset(cx + 24, cy + 52), width: 40, height: 18),
       const Radius.circular(9),
     );
-    canvas.drawRRect(realPill, Paint()..color = palette.realClassification);
-    canvas.drawRRect(aiPill, Paint()..color = palette.aiClassification);
+    canvas.drawRRect(authPill, Paint()..color = palette.realClassification);
+    canvas.drawRRect(manipPill, Paint()..color = palette.aiClassification);
   }
 
   void _drawCornerBrackets(

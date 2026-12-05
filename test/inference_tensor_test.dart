@@ -21,24 +21,24 @@ void main() {
   /// g encodes y, b encodes (x+y) mod 256. Any transpose, stride error or
   /// channel reorder changes at least one of the three.
   img.Image signatureFrame() {
-    final frame = img.Image(width: 128, height: 128, numChannels: 3);
-    for (var y = 0; y < 128; y++) {
-      for (var x = 0; x < 128; x++) {
+    final frame = img.Image(width: 224, height: 224, numChannels: 3);
+    for (var y = 0; y < 224; y++) {
+      for (var x = 0; x < 224; x++) {
         frame.setPixelRgb(x, y, x, y, (x + y) % 256);
       }
     }
     return frame;
   }
 
-  int offset(int x, int y, int c) => 3 * (128 * y + x) + c;
+  int offset(int x, int y, int c) => 3 * (224 * y + x) + c;
 
   group('imageFlat layout', () {
     test('produces exactly one float32 per input element', () {
       final flat = InferenceTensors.imageFlat(signatureFrame());
       expect(flat.length, InferenceTensors.imageElementCount);
-      expect(flat.length, 128 * 128 * 3);
+      expect(flat.length, 224 * 224 * 3);
       expect(flat.buffer.asUint8List().length, InferenceTensors.imageByteLength);
-      expect(InferenceTensors.imageByteLength, 196608);
+      expect(InferenceTensors.imageByteLength, 602112);
     });
 
     test('NHWC row-major: pixel (x,y) lands at 3 * (size*y + x)', () {
@@ -47,8 +47,8 @@ void main() {
         [0, 0],
         [1, 0],
         [0, 1],
-        [63, 64],
-        [127, 127],
+        [111, 112],
+        [223, 223],
       ]) {
         final x = spot[0], y = spot[1];
         expect(flat[offset(x, y, 0)], x.toDouble(), reason: 'R at ($x,$y)');
@@ -68,7 +68,7 @@ void main() {
         if (v > max) max = v;
       }
       expect(min, 0.0);
-      expect(max, 254.0); // highest channel value the signature can produce
+      expect(max, 255.0); // highest channel value the signature can produce
       expect(max, greaterThan(1.0));
     });
 
@@ -93,7 +93,7 @@ void main() {
       // rather than unflattening the buffer under test, so agreement is a real
       // cross-check of the ordering claim and not a tautology.
       List<List<List<List<double>>>> referenceNested(img.Image frame) => [
-            List.generate(128, (y) => List.generate(128, (x) {
+            List.generate(224, (y) => List.generate(224, (x) {
                   final p = frame.getPixel(x, y);
                   return [
                     p.r.toInt().clamp(0, 255).toDouble(),
@@ -109,15 +109,15 @@ void main() {
       final fromPixels = referenceNested(frame);
 
       expect(fromFlat.length, fromPixels.length);
-      for (var y = 0; y < 128; y++) {
-        for (var x = 0; x < 128; x++) {
+      for (var y = 0; y < 224; y++) {
+        for (var x = 0; x < 224; x++) {
           expect(fromFlat[0][y][x], fromPixels[0][y][x],
               reason: 'channel mismatch at ($x,$y)');
         }
       }
     });
 
-    test('refuses a frame that was not resized to 128x128', () {
+    test('refuses a frame that was not resized to 224x224', () {
       final wrong = img.Image(width: 256, height: 256, numChannels: 3);
       expect(() => InferenceTensors.imageFlat(wrong), throwsArgumentError);
     });
@@ -134,12 +134,12 @@ void main() {
       return f;
     }
 
-    test('pads to ten frames worth of elements', () {
+    test('pads to sixteen frames worth of elements', () {
       final flat = InferenceTensors.videoFlat(
         List.generate(InferenceTensors.videoFrames, frame),
       );
       expect(flat.length, InferenceTensors.videoElementCount);
-      expect(flat.length, 10 * InferenceTensors.imageElementCount);
+      expect(flat.length, 16 * InferenceTensors.imageElementCount);
     });
 
     test('frame f starts at f * imageElementCount', () {
@@ -156,7 +156,7 @@ void main() {
       expect(() => InferenceTensors.videoFlat([frame(0)]), throwsArgumentError);
       expect(
         () => InferenceTensors.videoFlat(
-            List.generate(11, frame)),
+            List.generate(17, frame)),
         throwsArgumentError,
       );
     });
@@ -164,8 +164,8 @@ void main() {
 
   group('constants', () {
     test('agree with the tensor shapes documented in the service', () {
-      expect(InferenceTensors.imgSize, 128);
-      expect(InferenceTensors.videoFrames, 10);
+      expect(InferenceTensors.imgSize, 224);
+      expect(InferenceTensors.videoFrames, 16);
       expect(InferenceTensors.imageElementCount * 4,
           InferenceTensors.imageByteLength);
       expect(InferenceTensors.videoElementCount * 4,

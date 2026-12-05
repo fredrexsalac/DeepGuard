@@ -85,8 +85,8 @@ class _OutcomeFlagBannerState extends State<OutcomeFlagBanner> {
 
     final palette = DeepGuardPalette.of(context);
     final verdictLabel = widget.detectionResult == 'manipulated'
-        ? 'A.I. (MANIPULATED)'
-        : 'REAL (AUTHENTIC)';
+        ? 'MANIPULATED'
+        : 'AUTHENTIC';
     final outcome = flag.outcome;
 
     return Column(

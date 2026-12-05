@@ -4,6 +4,7 @@ import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
 import '../theme/app_theme.dart';
+import '../models/analysis_framing.dart';
 import '../models/prediction_result.dart';
 import '../models/provenance_snapshot.dart';
 import '../widgets/glass_card.dart';
@@ -42,14 +43,15 @@ class ResultScreen extends StatelessWidget {
     this.historyProvenance,
   });
 
-  /// Primary user-facing classification label: REAL or A.I.
-  String get _displayLabel {
-    if (result.result == null) return 'ERROR';
-    return result.result == DetectionResult.authentic ? 'REAL' : 'A.I.';
-  }
+  /// Primary user-facing classification label.
+  String get _displayLabel => result.resultLabel;
 
-  /// Internal model/dataset class preserved unchanged (Real / Fake).
+  /// Internal model/dataset class preserved unchanged (Real / Fake / Mixed / Unknown).
   String get _internalClass {
+    final sv = result.effectiveSceneVerdict;
+    if (sv == SceneVerdict.mixed) return 'Mixed';
+    if (sv == SceneVerdict.inconclusive) return 'Inconclusive';
+    if (sv == SceneVerdict.unsupportedIllustration) return 'Unsupported';
     if (result.result == null) return 'Unknown';
     return result.result == DetectionResult.authentic ? 'Real' : 'Fake';
   }
@@ -57,6 +59,12 @@ class ResultScreen extends StatelessWidget {
   bool get _isAuthentic => result.result == DetectionResult.authentic;
   bool get _isError => result.status == PredictionStatus.error;
   bool get _isImage => result.mediaType == MediaType.image;
+  SceneVerdict? get _scene => result.effectiveSceneVerdict;
+  List<FaceFinding> get _faces => result.framing?.faces ?? const [];
+  bool get _isNonBinaryScene =>
+      _scene == SceneVerdict.mixed ||
+      _scene == SceneVerdict.inconclusive ||
+      _scene == SceneVerdict.unsupportedIllustration;
 
   String? get _verdictKey {
     if (result.result == null) return null;
@@ -99,12 +107,18 @@ class ResultScreen extends StatelessWidget {
               children: [
                 // ── Error state ─────────────────────────────────────────────
                 if (_isError) ...[
-                  _ErrorCard(message: result.errorMessage, palette: palette),
+                  _ErrorCard(
+                    message: result.errorMessage,
+                    failureCategory: result.failureCategory,
+                    palette: palette,
+                  ),
                   const SizedBox(height: 18),
                 ],
 
                 // ── Low model confidence advisory ───────────────────────────
-                if (!_isError && !result.isHighConfidence) ...[
+                if (!_isError &&
+                    !_isNonBinaryScene &&
+                    !result.isHighConfidence) ...[
                   Container(
                     padding: const EdgeInsets.all(14),
                     decoration: BoxDecoration(
@@ -138,8 +152,7 @@ class ResultScreen extends StatelessWidget {
                               ),
                               const SizedBox(height: 3),
                               Text(
-                                'Scores below 70% indicate a borderline prediction. '
-                                'Consider testing a clearer, higher-resolution sample.',
+                                'Scores below 70% are borderline. Try a clearer sample.',
                                 style: TextStyle(
                                   color: palette.textPrimary,
                                   fontSize: 13.5,
@@ -167,44 +180,64 @@ class ResultScreen extends StatelessWidget {
                         // Accessible classification status pill (Icon + Text + Color)
                         Semantics(
                           header: true,
-                          label: _isAuthentic
-                              ? 'Classification Result: REAL. Media shows no detected AI manipulation patterns.'
-                              : 'Classification Result: A.I. Media shows patterns consistent with AI generation or manipulation.',
+                          label: _scene == SceneVerdict.unsupportedIllustration
+                              ? 'Classification Result: Unsupported illustration. Stylized artwork detected; human-face classifier not validated for illustrations.'
+                              : _scene == SceneVerdict.inconclusive
+                                  ? 'Classification Result: INCONCLUSIVE. Model probability is undecided.'
+                                  : _scene == SceneVerdict.mixed
+                                      ? 'Classification Result: MIXED. Different faces received different classifications.'
+                                      : _isAuthentic
+                                          ? 'Classification Result: AUTHENTIC. Media shows no detected AI manipulation patterns.'
+                                          : 'Classification Result: MANIPULATED. Media shows patterns consistent with AI generation or manipulation.',
                           child: Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 18,
                               vertical: 10,
                             ),
                             decoration: BoxDecoration(
-                              color: verdictContainer,
+                              color: _isNonBinaryScene
+                                  ? palette.warningContainer
+                                  : verdictContainer,
                               borderRadius: BorderRadius.circular(30),
                               border: Border.all(
-                                color: verdictColor.withValues(alpha: 0.65),
+                                color: (_isNonBinaryScene
+                                        ? palette.warning
+                                        : verdictColor)
+                                    .withValues(alpha: 0.65),
                                 width: 1.5,
                               ),
                             ),
                             child: ExcludeSemantics(
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    _isAuthentic
-                                        ? Icons.verified_rounded
-                                        : Icons.warning_amber_rounded,
-                                    color: verdictTextColor,
-                                    size: 26,
-                                  ),
-                                  const SizedBox(width: 10),
-                                  Text(
-                                    _displayLabel,
-                                    style: TextStyle(
-                                      fontSize: 28,
-                                      fontWeight: FontWeight.w800,
-                                      color: verdictTextColor,
-                                      letterSpacing: 1.5,
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      _isNonBinaryScene
+                                          ? Icons.info_outline_rounded
+                                          : (_isAuthentic
+                                              ? Icons.verified_rounded
+                                              : Icons.warning_amber_rounded),
+                                      color: _isNonBinaryScene
+                                          ? palette.warningText
+                                          : verdictTextColor,
+                                      size: 26,
                                     ),
-                                  ),
-                                ],
+                                    const SizedBox(width: 10),
+                                    Text(
+                                      _displayLabel,
+                                      style: TextStyle(
+                                        fontSize: 28,
+                                        fontWeight: FontWeight.w800,
+                                        color: _isNonBinaryScene
+                                            ? palette.warningText
+                                            : verdictTextColor,
+                                        letterSpacing: 1.5,
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
                             ),
                           ),
@@ -213,9 +246,15 @@ class ResultScreen extends StatelessWidget {
 
                         // Short explanation
                         Text(
-                          _isAuthentic
-                              ? 'No signs of AI manipulation were detected in this ${_isImage ? "image" : "video"}.'
-                              : 'Patterns consistent with AI generation or deepfake manipulation were detected in this ${_isImage ? "image" : "video"}.',
+                          _scene == SceneVerdict.unsupportedIllustration
+                              ? 'Stylized artwork detected (${_faces.length} face${_faces.length == 1 ? '' : 's'}). The human-face classifier is not validated for illustrations.'
+                              : _scene == SceneVerdict.inconclusive
+                                  ? 'Model score is inside the undecided band. No forced REAL or A.I. verdict was assigned.'
+                                  : _scene == SceneVerdict.mixed
+                                      ? 'Mixed scene: detected faces received different individual classifications.'
+                                      : _isAuthentic
+                                          ? 'No AI manipulation detected in this ${_isImage ? "image" : "video"}.'
+                                          : 'AI generation or manipulation detected in this ${_isImage ? "image" : "video"}.',
                           textAlign: TextAlign.center,
                           style: TextStyle(
                             color: palette.textSecondary,
@@ -223,26 +262,32 @@ class ResultScreen extends StatelessWidget {
                             height: 1.45,
                           ),
                         ),
-                        const SizedBox(height: 22),
+                        if (_scene != SceneVerdict.unsupportedIllustration) ...[
+                          const SizedBox(height: 22),
 
-                        // Model Confidence Gauge
-                        ConfidenceGauge(
-                          confidence: result.confidence,
-                          size: 164,
-                          color: verdictColor,
-                          textColor: verdictTextColor,
-                        ),
-                        const SizedBox(height: 12),
-
-                        Text(
-                          'Model confidence reflects certainty for this individual file — not overall experimental model accuracy.',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            color: palette.textMuted,
-                            fontSize: 13,
-                            height: 1.4,
+                          // Model Confidence Gauge
+                          ConfidenceGauge(
+                            confidence: result.confidence,
+                            size: 164,
+                            color: _isNonBinaryScene
+                                ? palette.warning
+                                : verdictColor,
+                            textColor: _isNonBinaryScene
+                                ? palette.warningText
+                                : verdictTextColor,
                           ),
-                        ),
+                          const SizedBox(height: 12),
+
+                          Text(
+                            'Confidence for this file only — not overall model accuracy.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: palette.textMuted,
+                              fontSize: 13,
+                              height: 1.4,
+                            ),
+                          ),
+                        ],
                       ],
                     ),
                   ),
@@ -275,9 +320,15 @@ class ResultScreen extends StatelessWidget {
                       );
                       final classTile = _MetricSummaryTile(
                         icon: result.resultIcon,
-                        label: 'Model Class',
-                        value: '$_displayLabel ($_internalClass)',
-                        valueColor: verdictTextColor,
+                        label: _faces.length > 1 || _isNonBinaryScene
+                            ? 'Scene Summary'
+                            : 'Model Class',
+                        value: _faces.length > 1 || _isNonBinaryScene
+                            ? result.sceneSummaryLabel
+                            : '$_displayLabel ($_internalClass)',
+                        valueColor: _isNonBinaryScene
+                            ? palette.warningText
+                            : verdictTextColor,
                         palette: palette,
                       );
 
@@ -306,6 +357,16 @@ class ResultScreen extends StatelessWidget {
                         ),
                       );
                     },
+                  ),
+                  const SizedBox(height: 16),
+                ],
+
+                // ── Multi-face Individual Breakdown ──────────────────────────
+                if (!_isError && _faces.isNotEmpty) ...[
+                  _FaceFindingsCard(
+                    faces: _faces,
+                    sceneSummary: result.sceneSummaryLabel,
+                    palette: palette,
                   ),
                   const SizedBox(height: 16),
                 ],
@@ -426,13 +487,26 @@ class ResultScreen extends StatelessWidget {
                       if (isHistory && file.existsSync()) ...[
                         const SizedBox(height: 10),
                         Text(
-                          'Preserved ${_isImage ? "image" : "video"} evidence — '
-                          'retained locally for offline review and bundled inside '
-                          'exported DeepGuard ZIP archives.',
+                          'Saved locally (${_isImage ? "image" : "video"}) and bundled inside exported DeepGuard ZIP archives.',
                           style: TextStyle(
                             color: palette.textSecondary,
                             fontSize: 13,
                             height: 1.4,
+                          ),
+                        ),
+                      ],
+                      if (!_isError && result.gradCam != null) ...[
+                        const SizedBox(height: 12),
+                        SizedBox(
+                          width: double.infinity,
+                          child: OutlinedButton.icon(
+                            onPressed: () => showGradCamEvidenceDialog(
+                              context,
+                              gradCam: result.gradCam!,
+                              fallbackFilePath: _isImage ? filePath : null,
+                            ),
+                            icon: const Icon(Icons.gradient_rounded, size: 19),
+                            label: const Text('View Grad-CAM Evidence'),
                           ),
                         ),
                       ],
@@ -460,14 +534,16 @@ class ResultScreen extends StatelessWidget {
                 ],
 
                 // ── Digital Provenance & Origin Attribution ─────────────────
-                _ProvenanceSection(
-                  filePath: filePath,
-                  isHistory: isHistory,
-                  isVideo: !_isImage,
-                  entryId: result.id,
-                  snapshot: historyProvenance,
-                ),
-                const SizedBox(height: 20),
+                if (!_isError) ...[
+                  _ProvenanceSection(
+                    filePath: filePath,
+                    isHistory: isHistory,
+                    isVideo: !_isImage,
+                    entryId: result.id,
+                    snapshot: historyProvenance,
+                  ),
+                  const SizedBox(height: 20),
+                ],
 
                 // ── Primary Navigation Actions ──────────────────────────────
                 LayoutBuilder(
@@ -618,13 +694,17 @@ class _MetricSummaryTile extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 4),
-              Text(
-                value,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  color: valueColor,
-                  fontWeight: FontWeight.w800,
-                  fontSize: 16,
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  value,
+                  maxLines: 1,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: valueColor,
+                    fontWeight: FontWeight.w800,
+                    fontSize: 16,
+                  ),
                 ),
               ),
             ],
@@ -637,23 +717,52 @@ class _MetricSummaryTile extends StatelessWidget {
 
 class _ErrorCard extends StatelessWidget {
   final String? message;
+  final FailureCategory? failureCategory;
   final DeepGuardPalette palette;
 
-  const _ErrorCard({this.message, required this.palette});
+  const _ErrorCard({
+    this.message,
+    this.failureCategory,
+    required this.palette,
+  });
 
   @override
   Widget build(BuildContext context) {
+    final isNoFace = failureCategory == FailureCategory.noSupportedFace;
+    final badgeText = switch (failureCategory) {
+      FailureCategory.noSupportedFace => 'NO FACE DETECTED',
+      FailureCategory.corruptedMedia => 'CORRUPTED MEDIA',
+      FailureCategory.unsupportedFileType => 'UNSUPPORTED FILE',
+      FailureCategory.detectionFailed => 'DETECTION FAILED',
+      FailureCategory.inferenceFailed => 'INFERENCE FAILED',
+      null => 'FAILED',
+    };
+    final titleText = switch (failureCategory) {
+      FailureCategory.noSupportedFace => 'No Supported Face Detected',
+      FailureCategory.corruptedMedia => 'Invalid or Corrupted Media',
+      FailureCategory.unsupportedFileType => 'Unsupported File Type',
+      FailureCategory.detectionFailed => 'Face Detection Failed',
+      FailureCategory.inferenceFailed => 'Model Inference Failed',
+      null => 'Analysis Failed',
+    };
+    final containerColor =
+        isNoFace ? palette.warningContainer : palette.errorContainer;
+    final accentColor = isNoFace ? palette.warning : palette.error;
+    final textColor = isNoFace ? palette.warningText : palette.errorText;
+
     return Semantics(
       liveRegion: true,
       child: GlassCard(
-        backgroundColor: palette.errorContainer,
-        borderColor: palette.error.withValues(alpha: 0.65),
+        backgroundColor: containerColor,
+        borderColor: accentColor.withValues(alpha: 0.65),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Icon(
-              Icons.error_outline_rounded,
-              color: palette.errorText,
+              isNoFace
+                  ? Icons.face_retouching_off_rounded
+                  : Icons.error_outline_rounded,
+              color: textColor,
               size: 24,
             ),
             const SizedBox(width: 12),
@@ -661,10 +770,33 @@ class _ErrorCard extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: palette.surface,
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(
+                        color: accentColor.withValues(alpha: 0.7),
+                      ),
+                    ),
+                    child: Text(
+                      badgeText,
+                      style: TextStyle(
+                        color: textColor,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 1.0,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
                   Text(
-                    'Analysis Could Not Complete',
+                    titleText,
                     style: TextStyle(
-                      color: palette.errorText,
+                      color: textColor,
                       fontSize: 16,
                       fontWeight: FontWeight.w700,
                     ),
@@ -684,6 +816,119 @@ class _ErrorCard extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _FaceFindingsCard extends StatelessWidget {
+  final List<FaceFinding> faces;
+  final String sceneSummary;
+  final DeepGuardPalette palette;
+
+  const _FaceFindingsCard({
+    required this.faces,
+    required this.sceneSummary,
+    required this.palette,
+  });
+
+  Color _verdictColor(FaceVerdict v) => switch (v) {
+        FaceVerdict.real => palette.realText,
+        FaceVerdict.ai => palette.aiText,
+        FaceVerdict.inconclusive => palette.warningText,
+        FaceVerdict.unsupported => palette.accentText,
+        FaceVerdict.notClassified || FaceVerdict.failed => palette.textMuted,
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    return GlassCard(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Detected Faces (${faces.length})',
+                  style: TextStyle(
+                    color: palette.textPrimary,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: palette.surfaceElevated,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: palette.border),
+                ),
+                child: Text(
+                  sceneSummary,
+                  style: TextStyle(
+                    color: palette.textSecondary,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          for (final f in faces) ...[
+            Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: palette.surfaceElevated,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: palette.border),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Face ${f.index} — ${f.label}',
+                          style: TextStyle(
+                            color: _verdictColor(f.verdict),
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        if (f.note.isNotEmpty) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            f.note,
+                            style: TextStyle(
+                              color: palette.textMuted,
+                              fontSize: 12.5,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  if (f.confidence != null)
+                    Text(
+                      '${(f.confidence! * 100).toStringAsFixed(1)}%',
+                      style: TextStyle(
+                        color: palette.textPrimary,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }

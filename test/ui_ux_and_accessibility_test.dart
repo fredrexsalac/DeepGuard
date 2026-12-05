@@ -225,6 +225,8 @@ void main() {
       expect(find.text('Analyze Media'), findsOneWidget);
 
       // Strictly forbidden on homepage
+      expect(find.textContaining('94%'), findsNothing);
+      expect(find.textContaining('84%'), findsNothing);
       expect(find.textContaining('84.82'), findsNothing);
       expect(find.textContaining('71.67'), findsNothing);
       expect(find.textContaining('MODEL TEST ACCURACY'), findsNothing);
@@ -341,7 +343,7 @@ void main() {
 
       await tester.pump(const Duration(milliseconds: 50));
       expect(completedResult, isNotNull);
-      expect(completedResult!.resultLabel, 'REAL');
+      expect(completedResult!.resultLabel, 'AUTHENTIC');
     });
 
     testWidgets(
@@ -435,7 +437,7 @@ void main() {
 
       await tester.pump(const Duration(milliseconds: 50));
       expect(completedResult, isNotNull);
-      expect(completedResult!.resultLabel, 'A.I.');
+      expect(completedResult!.resultLabel, 'MANIPULATED');
     });
 
     testWidgets(
@@ -551,8 +553,8 @@ void main() {
       await tester.pump(const Duration(milliseconds: 200));
       await _capturePng(tester, realKey, 'result_real_light_mode.png');
 
-      expect(find.text('REAL'), findsOneWidget);
-      expect(find.text('REAL (Real)'), findsOneWidget);
+      expect(find.text('AUTHENTIC'), findsOneWidget);
+      expect(find.text('AUTHENTIC (Real)'), findsOneWidget);
       expect(find.text('Model Confidence'), findsWidgets);
       expect(find.text('92.6%'), findsWidgets);
       expect(find.textContaining('Prediction\nConfidence'), findsNothing);
@@ -583,8 +585,8 @@ void main() {
       await tester.pump(const Duration(milliseconds: 200));
       await _capturePng(tester, aiKey, 'result_ai_dark_mode.png');
 
-      expect(find.text('A.I.'), findsOneWidget);
-      expect(find.text('A.I. (Fake)'), findsOneWidget);
+      expect(find.text('MANIPULATED'), findsOneWidget);
+      expect(find.text('MANIPULATED (Fake)'), findsOneWidget);
       expect(find.text('87.4%'), findsWidgets);
     });
   });

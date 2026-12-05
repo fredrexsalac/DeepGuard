@@ -1,6 +1,53 @@
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 
+import 'analysis_framing.dart' show FaceVerdict;
+
+/// Configurable decision policy applied on top of the raw sigmoid output.
+///
+/// The trained weights are never touched: this only decides what to DO with a
+/// probability. A score inside the undecided band returns
+/// [FaceVerdict.inconclusive] instead of forcing a REAL/A.I. label.
+///
+///   P(A.I.) <  [realBelow]        → REAL
+///   P(A.I.) >= [aiAtOrAbove]      → A.I.
+///   otherwise                     → INCONCLUSIVE
+///
+/// ⚠ HONESTY NOTE — the [defaults] band (0.40 / 0.60) is a PROVISIONAL policy
+/// choice, NOT a calibrated value. No held-out validation set was available
+/// when it was chosen, and thresholds must never be tuned on the final test
+/// set. To calibrate, score a validation split that is disjoint from both the
+/// training and the test data, pick the band that meets a target error rate
+/// there, and only then pass it in. Widening the band trades coverage for
+/// fewer forced errors; it does NOT improve the model's underlying accuracy
+/// (84.82% image test accuracy is unchanged and is the only validated figure).
+class DecisionThresholds {
+  /// Scores strictly below this are REAL.
+  final double realBelow;
+
+  /// Scores at or above this are A.I.
+  final double aiAtOrAbove;
+
+  const DecisionThresholds({this.realBelow = 0.40, this.aiAtOrAbove = 0.60})
+      : assert(realBelow >= 0 && realBelow <= aiAtOrAbove && aiAtOrAbove <= 1,
+            'need 0 <= realBelow <= aiAtOrAbove <= 1');
+
+  /// Provisional, uncalibrated undecided band — see the class note.
+  static const DecisionThresholds defaults = DecisionThresholds();
+
+  /// The original single 0.5 cut-off with no undecided band.
+  static const DecisionThresholds binary =
+      DecisionThresholds(realBelow: 0.5, aiAtOrAbove: 0.5);
+
+  /// Maps a model P(A.I.) to a per-face verdict.
+  FaceVerdict verdictFor(double fakeProbability) {
+    final p = fakeProbability.clamp(0.0, 1.0);
+    if (p >= aiAtOrAbove) return FaceVerdict.ai;
+    if (p < realBelow) return FaceVerdict.real;
+    return FaceVerdict.inconclusive;
+  }
+}
+
 /// Internal class labels — mirrors the model/dataset terminology exactly.
 /// Do NOT rename these to Authentic/Manipulated; that mapping is UI-only.
 enum InternalLabel {

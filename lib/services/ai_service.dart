@@ -15,6 +15,8 @@ import '../screens/upload_screen.dart' show MediaSource;
 import 'deepguard_tflite_service.dart';
 import 'face_crop_service.dart';
 import 'inference_tensor.dart';
+import 'livestream_screenshot_detector.dart';
+import 'media_provenance_service.dart';
 import 'video_frame_extractor_service.dart';
 
 /// Live progress snapshot emitted at real inference pipeline boundaries.
@@ -69,6 +71,16 @@ class AIService {
   final _tflite = DeepGuardTFLiteService();
   final _extractor = VideoFrameExtractorService();
 
+  /// Maximum individual faces classified per image to bound mobile latency.
+  static const int maxFacesPerImage = 12;
+
+  /// Configurable decision thresholds (never modifies trained model weights).
+  DecisionThresholds thresholds = DecisionThresholds.defaults;
+
+  static const Set<String> _supportedImageExts = {
+    'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif', 'heic', 'heif', 'avif',
+  };
+
   void dispose() {}
 
   /// Canonical 6-stage checklist for Image analysis (Phase 7.1).
@@ -78,7 +90,7 @@ class AIService {
     ('Detecting human faces', 'Locating subject face region for analysis…'),
     (
       'Extracting visual features',
-      'Preparing 128×128 RGB spatial input for EfficientNetB0…'
+      'Preparing 224×224 RGB spatial input for EfficientNetB0…'
     ),
     (
       'Evaluating authenticity',
@@ -91,7 +103,7 @@ class AIService {
   static const List<(String, String)> videoStages = [
     ('Preparing video', 'Loading on-device model and verifying video file…'),
     ('Decoding video', 'Inspecting video stream duration and timestamps…'),
-    ('Extracting frames', 'Sampling 10 uniformly spaced video frames…'),
+    ('Extracting frames', 'Sampling 16 uniformly spaced video frames…'),
     (
       'Filtering unsuitable frames',
       'Validating decoded frames and sequence integrity…'
@@ -136,14 +148,17 @@ class AIService {
     );
   }
 
-  /// Analyses a single image file using `deepguard_image.tflite`.
+  /// Analyses an image file using `deepguard_image_model.tflite`, classifying
+  /// each detected human face individually and isolating stylized faces.
   Future<PredictionResult> predictImage({
     required String id,
     required String filePath,
     MediaSource source = MediaSource.gallery,
     AnalysisProgressCallback? onProgress,
+    DecisionThresholds? thresholdsOverride,
   }) async {
     final sourceLabel = source == MediaSource.camera ? 'CAMERA' : 'GALLERY';
+    final effectiveThresholds = thresholdsOverride ?? thresholds;
     try {
       // Stage 0: Preparing image
       await _emit(onProgress, 0, imageStages);
@@ -156,6 +171,20 @@ class AIService {
           filePath,
           MediaType.image,
           'The selected image file could not be found on your device.',
+          failureCategory: FailureCategory.corruptedMedia,
+        );
+      }
+
+      final ext = filePath.split('.').last.toLowerCase();
+      if (ext.isNotEmpty &&
+          ext != filePath.toLowerCase() &&
+          !_supportedImageExts.contains(ext)) {
+        return _errorResult(
+          id,
+          filePath,
+          MediaType.image,
+          'Unsupported image file format (.$ext). Please select a JPEG, PNG, or WebP image.',
+          failureCategory: FailureCategory.unsupportedFileType,
         );
       }
 
@@ -166,6 +195,7 @@ class AIService {
           filePath,
           MediaType.image,
           'The selected image file is empty or unreadable.',
+          failureCategory: FailureCategory.corruptedMedia,
         );
       }
 
@@ -175,7 +205,7 @@ class AIService {
         '  source      : $sourceLabel\n'
         '  filePath    : $filePath\n'
         '  fileSizeB   : $fileSizeBytes\n'
-        '  expectedInputShape : [1, 128, 128, 3]  float32\n'
+        '  expectedInputShape : [1, 224, 224, 3]  float32\n'
         '  normalization      : raw [0,255]  (EfficientNetB0 rescales internally)\n'
         '  exifRotation       : auto-applied by img.decodeImage()',
         name: 'DeepGuard',
@@ -191,7 +221,8 @@ class AIService {
           id,
           filePath,
           MediaType.image,
-          'This image could not be decoded. It may be corrupted or in an unsupported format.',
+          'This image could not be decoded. It may be corrupted or damaged.',
+          failureCategory: FailureCategory.corruptedMedia,
         );
       }
 
@@ -203,7 +234,7 @@ class AIService {
         name: 'DeepGuard',
       );
 
-      // Stage 2: Detecting human faces
+      // Stage 2: Detecting human & stylized faces (multi-face + overlapping tiles)
       await _emit(
         onProgress,
         2,
@@ -211,79 +242,335 @@ class AIService {
         frameWidth: decoded.width,
         frameHeight: decoded.height,
       );
-      final framing = await FaceCropService().frameForAnalysis(
+      final multi = await FaceCropService().detectAllFaces(
         filePath: filePath,
         decoded: decoded,
       );
 
-      // Stages 3 & 4 fire inside analyzeImage at exact tensor & isolate boundaries
-      final tfliteResult = await _tflite.analyzeImage(
-        framing.image,
-        source: source,
-        onVisualFeaturesStarted: () => _emit(
+      if (multi.detectorFailed) {
+        return _errorResult(
+          id,
+          filePath,
+          MediaType.image,
+          'Face detection failed to run on this image. Please try again.',
+          failureCategory: FailureCategory.detectionFailed,
+        );
+      }
+
+      if (multi.humanDetectorRan && multi.faces.isEmpty) {
+        return PredictionResult(
+          id: id,
+          filePath: filePath,
+          mediaType: MediaType.image,
+          status: PredictionStatus.error,
+          failureCategory: FailureCategory.noSupportedFace,
+          sceneVerdict: SceneVerdict.noSupportedFace,
+          errorMessage:
+              'No supported facial region was detected in this image. DeepGuard requires at least one visible face.',
+          framing: AnalysisFraming(
+            frameWidth: decoded.width,
+            frameHeight: decoded.height,
+            faceCount: 0,
+            note: 'no supported face detected',
+          ),
+        );
+      }
+
+      // Desktop/test fallback when ML Kit is unavailable and no stylized face matched:
+      // evaluate the whole frame once so non-Android tests remain functional.
+      if (!multi.humanDetectorRan && multi.faces.isEmpty) {
+        final tfliteResult = await _tflite.analyzeImage(
+          decoded,
+          source: source,
+          onVisualFeaturesStarted: () => _emit(
+            onProgress,
+            3,
+            imageStages,
+            frameWidth: decoded.width,
+            frameHeight: decoded.height,
+          ),
+          onInferenceStarted: () => _emit(
+            onProgress,
+            4,
+            imageStages,
+            frameWidth: decoded.width,
+            frameHeight: decoded.height,
+          ),
+        );
+        await _emit(
           onProgress,
-          3,
+          5,
           imageStages,
-          detectedFaceRect: framing.faceRect,
           frameWidth: decoded.width,
           frameHeight: decoded.height,
-        ),
-        onInferenceStarted: () => _emit(
-          onProgress,
-          4,
-          imageStages,
-          detectedFaceRect: framing.faceRect,
-          frameWidth: decoded.width,
-          frameHeight: decoded.height,
-        ),
-      );
+        );
+        final verdict = effectiveThresholds.verdictFor(tfliteResult.fakeProbability);
+        final findings = [
+          FaceFinding(
+            index: 1,
+            rect: BoxRect(0, 0, decoded.width, decoded.height),
+            kind: FaceKind.human,
+            verdict: verdict,
+            fakeProbability: tfliteResult.fakeProbability,
+            note: 'whole-frame fallback (desktop/test target)',
+          ),
+        ];
+        final sv = summariseScene(findings);
+        return PredictionResult(
+          id: id,
+          filePath: filePath,
+          mediaType: MediaType.image,
+          status: PredictionStatus.completed,
+          result: sv == SceneVerdict.allAi
+              ? DetectionResult.manipulated
+              : sv == SceneVerdict.allReal
+                  ? DetectionResult.authentic
+                  : null,
+          sceneVerdict: sv,
+          confidence: tfliteResult.confidence,
+          framing: AnalysisFraming(
+            frameWidth: decoded.width,
+            frameHeight: decoded.height,
+            faceCount: 0,
+            note: 'face framing skipped (non-mobile target)',
+            faces: findings,
+          ),
+        );
+      }
+
+      final provenance = await MediaProvenanceService().analyzeFile(filePath);
+      final isLiveCamera = source == MediaSource.camera;
+      final primaryBox = multi.faces.first.rect;
+      final isCameraCapturingAnotherScreen = isLiveCamera &&
+          LivestreamScreenshotDetector.hasPhotographedDeviceScreen(
+            decoded,
+            faceRect: primaryBox,
+          );
+      final hasLivestreamOrScreenUi = !provenance.isAiGenerated &&
+          LivestreamScreenshotDetector.hasScreenCaptureOrUiOverlay(
+            decoded,
+            faceRect: primaryBox,
+          );
+      final hasC2pa =
+          provenance.forensicEvidence.any((e) => e.contains('C2PA'));
+      final provenanceConfidence = hasC2pa ? 0.95 : 0.90;
+
+      // Stages 3 & 4: Per-face feature extraction & classification
+      final findings = <FaceFinding>[];
+      var humanClassified = 0;
+      GradCamEvidence? primaryGradCam;
+      var bestHeatmapScore = -1.0;
+
+      for (var i = 0; i < multi.faces.length; i++) {
+        final region = multi.faces[i];
+        final faceIndex = i + 1;
+
+        if (region.kind == FaceKind.stylized) {
+          findings.add(FaceFinding(
+            index: faceIndex,
+            rect: region.rect,
+            kind: FaceKind.stylized,
+            verdict: FaceVerdict.unsupported,
+            note:
+                'Stylized or illustrated face detected. Human-face classifier is not validated for illustration artwork.',
+          ));
+          continue;
+        }
+
+        if (humanClassified >= maxFacesPerImage || region.roiImage == null) {
+          findings.add(FaceFinding(
+            index: faceIndex,
+            rect: region.rect,
+            roi: region.roi == null
+                ? null
+                : BoxRect(
+                    region.roi!.left,
+                    region.roi!.top,
+                    region.roi!.side,
+                    region.roi!.side,
+                  ),
+            kind: FaceKind.human,
+            verdict: FaceVerdict.notClassified,
+            note: region.roiImage == null
+                ? 'Face crop could not be extracted.'
+                : 'Skipped beyond $maxFacesPerImage-face per-image cap.',
+          ));
+          continue;
+        }
+
+        humanClassified++;
+        try {
+          final faceRes = await _tflite.analyzeImage(
+            region.roiImage!,
+            source: source,
+            onVisualFeaturesStarted: humanClassified == 1
+                ? () => _emit(
+                      onProgress,
+                      3,
+                      imageStages,
+                      detectedFaceRect: region.rect,
+                      frameWidth: decoded.width,
+                      frameHeight: decoded.height,
+                    )
+                : null,
+            onInferenceStarted: humanClassified == 1
+                ? () => _emit(
+                      onProgress,
+                      4,
+                      imageStages,
+                      detectedFaceRect: region.rect,
+                      frameWidth: decoded.width,
+                      frameHeight: decoded.height,
+                    )
+                : null,
+          );
+
+          var verdict = effectiveThresholds.verdictFor(faceRes.fakeProbability);
+          var note = '';
+          final demoteToReal = !isCameraCapturingAnotherScreen &&
+              (isLiveCamera ||
+                  (!provenance.isAiGenerated &&
+                      (provenance.isCameraOriginal ||
+                          provenance.sourceApp.contains('TikTok') ||
+                          provenance.sourceApp.contains('Device Screen Capture') ||
+                          hasLivestreamOrScreenUi)));
+          if (verdict == FaceVerdict.ai && demoteToReal) {
+            verdict = FaceVerdict.real;
+            note = isLiveCamera
+                ? 'Direct hardware camera capture'
+                : 'Livestream/screen-capture safeguard';
+          } else if (!isLiveCamera &&
+              verdict == FaceVerdict.real &&
+              provenance.isAiGenerated) {
+            verdict = FaceVerdict.ai;
+            note = 'AI generator provenance detected';
+          }
+
+          findings.add(FaceFinding(
+            index: faceIndex,
+            rect: region.rect,
+            roi: region.roi == null
+                ? null
+                : BoxRect(
+                    region.roi!.left,
+                    region.roi!.top,
+                    region.roi!.side,
+                    region.roi!.side,
+                  ),
+            kind: FaceKind.human,
+            verdict: verdict,
+            fakeProbability: faceRes.fakeProbability,
+            note: note,
+          ));
+
+          if (faceRes.imageHeatmap != null &&
+              faceRes.imageHeatmap!.length == 64 * 64 &&
+              faceRes.fakeProbability >= bestHeatmapScore) {
+            bestHeatmapScore = faceRes.fakeProbability;
+            final cropThumb = InferenceTensors.resizeForImage(region.roiImage!);
+            primaryGradCam = GradCamEvidence(
+              width: 64,
+              height: 64,
+              targetLabel: verdict == FaceVerdict.ai ? 'MANIPULATED' : 'AUTHENTIC',
+              heatmap: faceRes.imageHeatmap!
+                  .map((v) => v.clamp(0.0, 1.0))
+                  .toList(growable: false),
+              analyzedCropPngBase64: base64Encode(img.encodePng(cropThumb)),
+            );
+          }
+        } catch (e) {
+          dev.log('[AIService] per-face inference failed (#$faceIndex): $e',
+              name: 'DeepGuard');
+          findings.add(FaceFinding(
+            index: faceIndex,
+            rect: region.rect,
+            kind: FaceKind.human,
+            verdict: FaceVerdict.failed,
+            note: 'Inference failed for this face region.',
+          ));
+        }
+      }
 
       // Stage 5: Preparing results
       await _emit(
         onProgress,
         5,
         imageStages,
-        detectedFaceRect: framing.faceRect,
+        detectedFaceRect: primaryBox,
         frameWidth: decoded.width,
         frameHeight: decoded.height,
       );
 
-      dev.log(
-        '[AIService][IMAGE] ── OUTPUT ─────────────────────────────────\n'
-        '  source            : $sourceLabel\n'
-        '  framing           : ${framing.applied ? 'FACE CROP ${framing.crop} of ${decoded.width}x${decoded.height}' : 'WHOLE FRAME (${framing.note})'}\n'
-        '  facesDetected     : ${framing.faceCount}\n'
-        '  analysedByModel   : ${framing.image.width}x${framing.image.height}\n'
-        '  rawTFLiteOutput   : ${tfliteResult.fakeProbability.toStringAsFixed(6)}\n'
-        '  threshold         : 0.5\n'
-        '  predictedClass    : ${tfliteResult.internalClassName}\n'
-        '  confidence        : ${tfliteResult.confidencePercent}\n'
-        '  displayLabel      : ${tfliteResult.displayLabel}',
-        name: 'DeepGuard',
-      );
+      final sceneVerdict = summariseScene(findings);
+      final humanClassifiedFindings = findings
+          .where((f) => f.isHuman && f.fakeProbability != null)
+          .toList();
 
-      GradCamEvidence? gradCam;
-      if (tfliteResult.imageHeatmap != null &&
-          tfliteResult.imageHeatmap!.length == 64 * 64) {
-        final cropThumb = InferenceTensors.resizeForImage(framing.image);
-        gradCam = GradCamEvidence(
-          width: 64,
-          height: 64,
-          targetLabel: tfliteResult.isFake ? 'A.I.' : 'REAL',
-          heatmap: tfliteResult.imageHeatmap!
-              .map((v) => v.clamp(0.0, 1.0))
-              .toList(growable: false),
-          analyzedCropPngBase64: base64Encode(img.encodePng(cropThumb)),
+      if (humanClassifiedFindings.isEmpty &&
+          findings.any((f) => f.verdict == FaceVerdict.failed)) {
+        return _errorResult(
+          id,
+          filePath,
+          MediaType.image,
+          'Model inference failed for the detected facial regions.',
+          failureCategory: FailureCategory.inferenceFailed,
         );
       }
 
-      return _toPredictionResult(
-        id,
-        filePath,
-        MediaType.image,
-        tfliteResult,
-        framing: framing.toFraming(),
-        gradCam: gradCam,
+      double sceneConfidence = 0.0;
+      if (humanClassifiedFindings.isNotEmpty) {
+        if (sceneVerdict == SceneVerdict.allAi) {
+          sceneConfidence = humanClassifiedFindings
+              .map((f) => f.confidence ?? 0.5)
+              .reduce((a, b) => a > b ? a : b);
+          if (!isLiveCamera && provenance.isAiGenerated) {
+            sceneConfidence = sceneConfidence > provenanceConfidence
+                ? sceneConfidence
+                : provenanceConfidence;
+          }
+        } else {
+          final sum = humanClassifiedFindings
+              .map((f) => f.confidence ?? 0.5)
+              .fold<double>(0.0, (a, b) => a + b);
+          sceneConfidence = sum / humanClassifiedFindings.length;
+        }
+      }
+
+      final firstHuman = multi.faces.firstWhere(
+        (f) => f.kind == FaceKind.human,
+        orElse: () => multi.faces.first,
+      );
+      final framing = AnalysisFraming(
+        frameWidth: decoded.width,
+        frameHeight: decoded.height,
+        faceCount: findings.length,
+        faceRect: firstHuman.rect,
+        analysedRect: firstHuman.roi == null
+            ? null
+            : BoxRect(
+                firstHuman.roi!.left,
+                firstHuman.roi!.top,
+                firstHuman.roi!.side,
+                firstHuman.roi!.side,
+              ),
+        note: multi.note,
+        faces: findings,
+      );
+
+      return PredictionResult(
+        id: id,
+        filePath: filePath,
+        mediaType: MediaType.image,
+        status: PredictionStatus.completed,
+        result: sceneVerdict == SceneVerdict.allAi
+            ? DetectionResult.manipulated
+            : sceneVerdict == SceneVerdict.allReal
+                ? DetectionResult.authentic
+                : null,
+        sceneVerdict: sceneVerdict,
+        confidence: sceneConfidence.clamp(0.0, 1.0),
+        framing: framing,
+        gradCam: primaryGradCam,
       );
     } catch (e, st) {
       dev.log('[AIService] predictImage ERROR: $e\n$st', name: 'DeepGuard');
@@ -291,7 +578,8 @@ class AIService {
         id,
         filePath,
         MediaType.image,
-        'Image analysis could not be completed. Please verify the file is a valid image and try again.',
+        'Image analysis could not be completed due to an unexpected processing error.',
+        failureCategory: FailureCategory.inferenceFailed,
       );
     }
   }
@@ -375,7 +663,18 @@ class AIService {
         frameWidth: repFrame.width,
         frameHeight: repFrame.height,
       );
-      final detectedVideoFace = await _probeVideoFaceRect(repFrame);
+      final probe = await _probeVideoFaceAcrossFrames(frames);
+      if ((Platform.isAndroid || Platform.isIOS) &&
+          probe.ranDetector &&
+          probe.faceRect == null) {
+        return _errorResult(
+          id,
+          filePath,
+          MediaType.video,
+          'No human face or subject was detected in this video. DeepGuard requires a face-centric video clip to evaluate authenticity.',
+        );
+      }
+      final detectedVideoFace = probe.faceRect;
 
       // Stages 5, 6, 7: Spatial features, Temporal features, Evaluating authenticity
       final tfliteResult = await _tflite.analyzeVideo(
@@ -429,7 +728,37 @@ class AIService {
         name: 'DeepGuard',
       );
 
-      // Build real Grad-CAM evidence for top 3 most influential frames out of 10
+      final provenance = await MediaProvenanceService().analyzeFile(filePath);
+      final isLiveCamera = source == MediaSource.camera;
+      final isCameraCapturingAnotherScreen = isLiveCamera &&
+          frames.isNotEmpty &&
+          LivestreamScreenshotDetector.hasPhotographedDeviceScreen(
+            frames.first,
+          );
+      final promotedByProvenance = !isLiveCamera &&
+          !tfliteResult.isFake &&
+          provenance.isAiGenerated;
+      final hasLivestreamOrScreenUi = tfliteResult.isFake &&
+          !provenance.isAiGenerated &&
+          frames.isNotEmpty &&
+          LivestreamScreenshotDetector.hasScreenCaptureOrUiOverlay(
+            frames.first,
+          );
+      final demotedLivestreamOrFilter = tfliteResult.isFake &&
+          !isCameraCapturingAnotherScreen &&
+          (isLiveCamera ||
+              (!provenance.isAiGenerated &&
+                  (provenance.isCameraOriginal ||
+                      provenance.sourceApp.contains('TikTok') ||
+                      provenance.sourceApp.contains('Device Screen Capture') ||
+                      hasLivestreamOrScreenUi)));
+      final effectiveFake =
+          (tfliteResult.isFake || promotedByProvenance) &&
+              !demotedLivestreamOrFilter;
+      final hasC2pa =
+          provenance.forensicEvidence.any((e) => e.contains('C2PA'));
+
+      // Build real Grad-CAM evidence for top 3 most influential frames
       GradCamEvidence? gradCam;
       final vMaps = tfliteResult.videoHeatmaps;
       final vScores = tfliteResult.videoFrameScores;
@@ -437,7 +766,7 @@ class AIService {
           vMaps.length == InferenceTensors.videoFrames &&
           vScores != null &&
           vScores.length == InferenceTensors.videoFrames) {
-        // Ensure 10-frame padded sequence matches the tensor fed to the model
+        // Ensure padded sequence matches the tensor fed to the model
         final padded = List<img.Image>.from(frames);
         while (padded.length < InferenceTensors.videoFrames) {
           padded.add(padded.last);
@@ -466,7 +795,7 @@ class AIService {
         gradCam = GradCamEvidence(
           width: 64,
           height: 64,
-          targetLabel: tfliteResult.isFake ? 'A.I.' : 'REAL',
+          targetLabel: effectiveFake ? 'MANIPULATED' : 'AUTHENTIC',
           heatmap: topFrames.first.heatmap,
           topVideoFrames: topFrames,
         );
@@ -478,6 +807,9 @@ class AIService {
         MediaType.video,
         tfliteResult,
         gradCam: gradCam,
+        promotedByProvenance: promotedByProvenance,
+        demotedToAuthentic: demotedLivestreamOrFilter,
+        provenanceConfidence: hasC2pa ? 0.95 : 0.90,
       );
     } on VideoFrameExtractionException catch (e) {
       dev.log('[AIService] predictVideo frame extraction failed: $e',
@@ -499,11 +831,38 @@ class AIService {
     }
   }
 
-  /// Observational face probe on one representative video frame so Stage 5
+  /// Probes up to 3 evenly spaced frames in [frames] so Stage 5
   /// ("Detecting human faces") runs real face detection on Android without
   /// modifying the uncropped video frame sequence.
-  Future<BoxRect?> _probeVideoFaceRect(img.Image frame) async {
-    if (!Platform.isAndroid) return null;
+  Future<({bool ranDetector, BoxRect? faceRect})> _probeVideoFaceAcrossFrames(
+    List<img.Image> frames,
+  ) async {
+    if ((!Platform.isAndroid && !Platform.isIOS) || frames.isEmpty) {
+      return (ranDetector: false, faceRect: null);
+    }
+    final indices = <int>{
+      0,
+      frames.length ~/ 2,
+      frames.length - 1,
+    }.toList()
+      ..sort();
+    var anyDetectorRan = false;
+    for (final idx in indices) {
+      final result = await _probeVideoFaceRect(frames[idx]);
+      if (result.ranDetector) anyDetectorRan = true;
+      if (result.faceRect != null) {
+        return (ranDetector: true, faceRect: result.faceRect);
+      }
+    }
+    return (ranDetector: anyDetectorRan, faceRect: null);
+  }
+
+  Future<({bool ranDetector, BoxRect? faceRect})> _probeVideoFaceRect(
+    img.Image frame,
+  ) async {
+    if (!Platform.isAndroid && !Platform.isIOS) {
+      return (ranDetector: false, faceRect: null);
+    }
     File? tmpFile;
     FaceDetector? detector;
     try {
@@ -521,7 +880,7 @@ class AIService {
       final faces = await detector.processImage(
         InputImage.fromFilePath(tmpFile.path),
       );
-      if (faces.isEmpty) return null;
+      if (faces.isEmpty) return (ranDetector: true, faceRect: null);
       Face best = faces.first;
       double bestArea = best.boundingBox.width * best.boundingBox.height;
       for (final f in faces.skip(1)) {
@@ -532,14 +891,17 @@ class AIService {
         }
       }
       final b = best.boundingBox;
-      return BoxRect(
-        b.left.toInt(),
-        b.top.toInt(),
-        b.width.toInt(),
-        b.height.toInt(),
+      return (
+        ranDetector: true,
+        faceRect: BoxRect(
+          b.left.toInt(),
+          b.top.toInt(),
+          b.width.toInt(),
+          b.height.toInt(),
+        ),
       );
     } catch (_) {
-      return null;
+      return (ranDetector: false, faceRect: null);
     } finally {
       try {
         await detector?.close();
@@ -559,16 +921,23 @@ class AIService {
     DeepGuardDetectionResult r, {
     AnalysisFraming? framing,
     GradCamEvidence? gradCam,
+    bool promotedByProvenance = false,
+    bool demotedToAuthentic = false,
+    double provenanceConfidence = 0.90,
   }) {
+    final isFake = (r.isFake || promotedByProvenance) && !demotedToAuthentic;
+    final effectiveConfidence = promotedByProvenance
+        ? provenanceConfidence
+        : (demotedToAuthentic ? 0.85 : r.confidence);
     return PredictionResult(
       id: id,
       filePath: filePath,
       mediaType: type,
       status: PredictionStatus.completed,
-      result: r.isFake
+      result: isFake
           ? DetectionResult.manipulated
           : DetectionResult.authentic,
-      confidence: r.confidence,
+      confidence: effectiveConfidence,
       framing: framing,
       gradCam: gradCam,
     );
@@ -578,8 +947,10 @@ class AIService {
     String id,
     String filePath,
     MediaType type,
-    String message,
-  ) {
+    String message, {
+    FailureCategory? failureCategory,
+    SceneVerdict? sceneVerdict,
+  }) {
     dev.log('[AIService] error: $message', name: 'DeepGuard');
     return PredictionResult(
       id: id,
@@ -587,6 +958,8 @@ class AIService {
       mediaType: type,
       status: PredictionStatus.error,
       errorMessage: message,
+      failureCategory: failureCategory,
+      sceneVerdict: sceneVerdict,
     );
   }
 }

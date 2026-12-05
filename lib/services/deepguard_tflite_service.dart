@@ -15,11 +15,11 @@ import 'inference_tensor.dart';
 ///   - deepguard_image.tflite  →  analyzeImage()
 ///   - deepguard_video.tflite  →  analyzeVideo()
 ///
-/// ─── CONFIRMED TENSOR LAYOUTS (binary + notebook inspection) ───────────────
+/// ─── CONFIRMED TENSOR LAYOUTS (shipped .tflite files, loaded read-only) ────
 ///
 ///   IMAGE MODEL
-///     IN  [0] 'serving_default_image_input_tflite_compatible:0'
-///             shape=[1, 128, 128, 3]  dtype=float32
+///     IN  [0] 'serving_default_input_layer_16:0'
+///             shape=[1, 224, 224, 3]  dtype=float32
 ///     OUT [0] 'StatefulPartitionedCall_1:0'
 ///             shape=[1, 1]            dtype=float32
 ///     Output is a raw sigmoid scalar.
@@ -27,27 +27,28 @@ import 'inference_tensor.dart';
 ///     <  0.5  →  Real  (AUTHENTIC)
 ///
 ///   VIDEO MODEL
-///     IN  [0] 'serving_default_video_input:0'
-///             shape=[1, 10, 128, 128, 3]  dtype=float32
-///     OUT [0] 'StatefulPartitionedCall_1:0'
+///     IN  [0] 'x'
+///             shape=[1, 16, 224, 224, 3]  dtype=float32
+///     OUT [0] 'Identity'
 ///             shape=[1, 1]               dtype=float32
 ///     Same sigmoid interpretation as image.
+///
+///   (`model_metadata.txt` and older comments say 128x128 / 10 frames; that
+///   text is stale — the interpreter rejects any buffer that is not 224x224.)
 ///
 /// ─── PREPROCESSING PIPELINE (must match training notebook exactly) ─────────
 ///
 ///   The training pipeline (Cell 18 / Cell 20 / Cell 78) does:
 ///     1. Decode image → RGB channels
-///     2. Resize to 128 × 128  (INTER_AREA / tf.image.resize)
+///     2. Image: tf.image.resize bilinear;  Video: cv2 INTER_AREA
 ///     3. Cast to float32
 ///     4. Feed directly to model  ← NO /255.0 normalization
 ///
 ///   EfficientNetB0 contains its own internal rescaling layer.
 ///   The model therefore expects raw pixel values in [0.0, 255.0].
 ///
-///   ⚠️  DO NOT divide pixel values by 255.0.
-///   ⚠️  Doing so produces values in [0.0, 1.0] which makes
-///       EfficientNetB0's internal rescaling produce near-zero
-///       feature maps, collapsing every prediction to ~0.0 (Authentic).
+///   ⚠️  DO NOT divide pixel values by 255.0. (Measured: a /255 input drives the
+///       image model to a near-constant ~0.77 regardless of content.)
 ///
 /// ─── CONFIRMED BY COLAB TFLite VERIFICATION (Cell 78) ─────────────────────
 ///   A real image fed WITHOUT /255.0 -> output 0.01437  (low/Real  — correct)
@@ -74,8 +75,10 @@ import 'inference_tensor.dart';
 ///   and the crop has not yet been observed on a device.
 class DeepGuardTFLiteService {
   // ── Asset paths ────────────────────────────────────────────────────────────
-  static const String _imageModelAsset = 'assets/models/deepguard_image.tflite';
-  static const String _videoModelAsset = 'assets/models/deepguard_video.tflite';
+  static const String _imageModelAsset =
+      'assets/models/deepguard_image_model.tflite';
+  static const String _videoModelAsset =
+      'assets/models/deepguard_video_model.tflite';
   static const String _imageGradCamAsset =
       'assets/models/deepguard_image_gradcam.tflite';
   static const String _videoGradCamAsset =
@@ -155,14 +158,17 @@ class DeepGuardTFLiteService {
 
   // ── Image inference ────────────────────────────────────────────────────────
 
-  /// Runs deepfake detection on a decoded [img.Image].
+  /// Runs deepfake detection on ONE face region (an [img.Image]).
   ///
-  /// Preprocessing pipeline (matches training notebook exactly):
-  ///   1. Resize to 128 × 128
-  ///   2. Extract RGB channels as float32 in [0.0, 255.0]  ← NO /255.0
-  ///   3. Shape: [1, 128, 128, 3]
+  /// Preprocessing pipeline (reproduces the training notebook, Cell 18):
+  ///   1. Convert to 8-bit RGB (gray → RGB replication, alpha dropped)
+  ///   2. Square region; area-reduce to 256 if larger (the dataset geometry)
+  ///   3. `tf.image.resize` bilinear (half-pixel, no antialias) to 224 × 224
+  ///   4. float32 in [0.0, 255.0]  ← NO /255.0
+  ///   5. Shape: [1, 224, 224, 3]
   ///
-  /// EfficientNetB0 handles its own internal rescaling.
+  /// EfficientNetB0 handles its own internal rescaling. Call once PER FACE; the
+  /// multi-face pipeline never merges faces into one tensor.
   ///
   /// [source] is used only for diagnostic logging — it does not affect output.
   Future<DeepGuardDetectionResult> analyzeImage(
@@ -184,10 +190,8 @@ class DeepGuardTFLiteService {
 
       await onVisualFeaturesStarted?.call();
 
-      // Resize to 128×128 (average ≈ cv2.INTER_AREA — matches training Cell 18)
-      // and build the raw float32 [0.0, 255.0] buffer.
-      final resized = InferenceTensors.resizeForImage(rawImage);
-      final input   = InferenceTensors.imageFlat(resized);
+      // Training-faithful resize + the raw float32 [0.0, 255.0] buffer.
+      final input = InferenceTensors.imageFlatFromRoi(rawImage);
 
       await onInferenceStarted?.call();
 
@@ -199,10 +203,10 @@ class DeepGuardTFLiteService {
       final confidence = isFake ? fakeProbability : (1.0 - fakeProbability);
 
       // ── FULL DIAGNOSTIC LOG (all 15 required fields) ──────────────────────
-      final samplePixel = resized.getPixel(64, 64);
-      final sampleR = samplePixel.r.toInt();
-      final sampleG = samplePixel.g.toInt();
-      final sampleB = samplePixel.b.toInt();
+      final sampleOffset = 3 * (imgSize * 64 + 64);
+      final sampleR = input[sampleOffset].toInt();
+      final sampleG = input[sampleOffset + 1].toInt();
+      final sampleB = input[sampleOffset + 2].toInt();
 
       dev.log(
         '[DeepGuard][IMAGE][INFERENCE]\n'
@@ -216,9 +220,9 @@ class DeepGuardTFLiteService {
         '  8.  samplePixel(64,64)  : R=$sampleR G=$sampleG B=$sampleB\n'
         '  9.  tensorShape         : [1, $imgSize, $imgSize, 3]\n'
         ' 10.  tensorDtype         : float32\n'
-        ' 11.  modelInputShape     : [1, 128, 128, 3]\n'
+        ' 11.  modelInputShape     : [1, 224, 224, 3]\n'
         ' 12.  rawTFLiteOutput     : ${fakeProbability.toStringAsFixed(6)}\n'
-        ' 13.  threshold           : 0.5\n'
+        ' 13.  threshold           : raw 0.5 (policy band applied by caller)\n'
         ' 14.  predictedClass      : ${isFake ? "Fake" : "Real"}  (Real=0  Fake=1)\n'
         ' 15.  displayLabel        : ${isFake ? "MANIPULATED" : "AUTHENTIC"}\n'
         '      confidence          : ${(confidence * 100).toStringAsFixed(2)}%\n'
@@ -231,6 +235,7 @@ class DeepGuardTFLiteService {
       return DeepGuardDetectionResult.fromFakeProbability(
         fakeProbability: fakeProbability,
         latencyMs: latencyMs,
+        imageHeatmap: outcome.imageHeatmap,
         videoHeatmaps: outcome.videoHeatmaps,
         videoFrameScores: outcome.videoFrameScores,
       );
@@ -326,6 +331,7 @@ class DeepGuardTFLiteService {
       return DeepGuardDetectionResult.fromFakeProbability(
         fakeProbability: fakeProbability,
         latencyMs: latencyMs,
+        imageHeatmap: outcome.imageHeatmap,
         videoHeatmaps: outcome.videoHeatmaps,
         videoFrameScores: outcome.videoFrameScores,
       );
@@ -375,7 +381,7 @@ class DeepGuardTFLiteService {
     if (image != null) {
       if (!_imageReady) await _loadImageModel();
       tensorShape = const [1, imgSize, imgSize, 3];
-      flat = InferenceTensors.imageFlat(InferenceTensors.resizeForImage(image));
+      flat = InferenceTensors.imageFlatFromRoi(image);
     } else {
       if (!_videoReady) await _loadVideoModel();
       final padded = List<img.Image>.from(videoFrameList!);

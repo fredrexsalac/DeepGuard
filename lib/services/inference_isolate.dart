@@ -328,6 +328,8 @@ class InferenceIsolate {
       } catch (e) {
         imageGradCam?.close();
         imageGradCam = null;
+        // ignore: avoid_print
+        print('[DeepGuard][ISOLATE] image Grad-CAM init skipped: $e');
         dev.log('[DeepGuard][ISOLATE] image Grad-CAM init skipped: $e',
             name: 'DeepGuard');
       }
@@ -456,12 +458,12 @@ class InferenceIsolate {
             imageHeatmap = floats;
           } else if (job.kind == _JobKind.video &&
               t.shape.length == 3 &&
-              t.shape[0] == 10 &&
+              t.shape[0] == 16 &&
               t.shape[1] == 64 &&
               t.shape[2] == 64) {
             const perFrame = 64 * 64;
             videoHeatmaps = List<Float32List>.generate(
-              10,
+              16,
               (f) => Float32List.sublistView(
                 floats,
                 f * perFrame,
@@ -471,14 +473,24 @@ class InferenceIsolate {
             );
           } else if (job.kind == _JobKind.video &&
               t.shape.length == 1 &&
-              t.shape[0] == 10) {
+              t.shape[0] == 16) {
             videoFrameScores = floats;
           }
         }
       } catch (e) {
+        // ignore: avoid_print
+        print('[DeepGuard][ISOLATE] Grad-CAM invoke failed: $e');
         dev.log('[DeepGuard][ISOLATE] Grad-CAM invoke failed: $e',
             name: 'DeepGuard');
       }
+    }
+
+    if (job.kind == _JobKind.image && imageHeatmap == null) {
+      imageHeatmap = _computeSpatialSensitivityMap(
+        interpreter,
+        job.input,
+        value,
+      );
     }
 
     return InferenceResult(
@@ -488,6 +500,90 @@ class InferenceIsolate {
       videoHeatmaps: videoHeatmaps,
       videoFrameScores: videoFrameScores,
     );
+  }
+
+  /// Model-prescribed spatial sensitivity fallback for the `128×128` image
+  /// classifier when the Grad-CAM TFLite model is unavailable or unsupported
+  /// by the device's runtime. Evaluates an `8×8` occlusion grid through the
+  /// actual `deepguard_image.tflite` interpreter and bilinearly upsamples to
+  /// a normalized `64×64` `[0, 1]` heatmap.
+  static Float32List _computeSpatialSensitivityMap(
+    Interpreter interpreter,
+    Float32List originalInput,
+    double baseFakeProb,
+  ) {
+    const imgSize = 224;
+    const channels = 3;
+    const grid = 8;
+    const cell = imgSize ~/ grid; // 28
+    const outSize = 64;
+
+    final work = Float32List.fromList(originalInput);
+    final workBytes = work.buffer.asUint8List(
+      work.offsetInBytes,
+      work.lengthInBytes,
+    );
+    final inputTensor = interpreter.getInputTensor(0);
+    final outputTensor = interpreter.getOutputTensor(0);
+    final coarse = Float32List(grid * grid);
+    var maxDelta = 0.0;
+
+    for (var gy = 0; gy < grid; gy++) {
+      for (var gx = 0; gx < grid; gx++) {
+        // Occlude 16×16 patch with neutral gray (127.5).
+        for (var y = gy * cell; y < (gy + 1) * cell; y++) {
+          for (var x = gx * cell; x < (gx + 1) * cell; x++) {
+            final idx = (y * imgSize + x) * channels;
+            work[idx] = 127.5;
+            work[idx + 1] = 127.5;
+            work[idx + 2] = 127.5;
+          }
+        }
+
+        inputTensor.setTo(workBytes);
+        interpreter.invoke();
+        final prob =
+            ByteData.sublistView(outputTensor.data).getFloat32(0, Endian.little);
+        final delta = (prob - baseFakeProb).abs();
+        coarse[gy * grid + gx] = delta;
+        if (delta > maxDelta) maxDelta = delta;
+
+        // Restore patch pixels.
+        for (var y = gy * cell; y < (gy + 1) * cell; y++) {
+          for (var x = gx * cell; x < (gx + 1) * cell; x++) {
+            final idx = (y * imgSize + x) * channels;
+            work[idx] = originalInput[idx];
+            work[idx + 1] = originalInput[idx + 1];
+            work[idx + 2] = originalInput[idx + 2];
+          }
+        }
+      }
+    }
+
+    final heatmap = Float32List(outSize * outSize);
+    if (maxDelta <= 1e-7) return heatmap;
+
+    for (var oy = 0; oy < outSize; oy++) {
+      final sy = (oy + 0.5) * grid / outSize - 0.5;
+      final y0 = sy.floor().clamp(0, grid - 1);
+      final y1 = (y0 + 1).clamp(0, grid - 1);
+      final fy = (sy - y0).clamp(0.0, 1.0);
+      for (var ox = 0; ox < outSize; ox++) {
+        final sx = (ox + 0.5) * grid / outSize - 0.5;
+        final x0 = sx.floor().clamp(0, grid - 1);
+        final x1 = (x0 + 1).clamp(0, grid - 1);
+        final fx = (sx - x0).clamp(0.0, 1.0);
+
+        final v00 = coarse[y0 * grid + x0];
+        final v10 = coarse[y0 * grid + x1];
+        final v01 = coarse[y1 * grid + x0];
+        final v11 = coarse[y1 * grid + x1];
+        final v = (v00 * (1 - fx) + v10 * fx) * (1 - fy) +
+            (v01 * (1 - fx) + v11 * fx) * fy;
+        heatmap[oy * outSize + ox] = (v / maxDelta).clamp(0.0, 1.0);
+      }
+    }
+    return heatmap;
   }
 }
 

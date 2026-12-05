@@ -43,9 +43,10 @@ flutter:
     - assets/images/deepguard_logo.png
     - assets/images/provenance/
     - deepfake_icon.png
-    - assets/models/deepguard_image.tflite
+    - assets/models/deepguard_image_model.tflite
     - assets/models/deepguard_image_gradcam.tflite
-    - assets/models/deepguard_video.tflite
+    - assets/models/deepguard_video_model.tflite
     - assets/models/deepguard_video_gradcam.tflite
     - assets/models/labels.txt
     - assets/models/model_metadata.txt
+    - assets/detectors/lbpcascade_animeface.xml

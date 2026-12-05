@@ -53,6 +53,172 @@ class BoxRect {
       );
 }
 
+/// Which detector produced a face region. The two pathways are deliberately
+/// separate: only [human] regions are inside the classifier's validated domain.
+enum FaceKind {
+  /// A conventional photographic face found by the on-device human-face detector.
+  human,
+
+  /// A stylised face (anime / manga / cartoon / illustration) found by the
+  /// separate stylised-face detector. Never sent to the REAL/A.I. classifier.
+  stylized,
+}
+
+/// The outcome for ONE detected face. These are per-face model decisions; they
+/// are never merged into a single hidden label.
+enum FaceVerdict {
+  /// P(A.I.) below the REAL threshold → class 0 (Real).
+  real,
+
+  /// P(A.I.) at/above the A.I. threshold → class 1 (Fake / A.I.).
+  ai,
+
+  /// The model score fell inside the undecided band; no forced label.
+  inconclusive,
+
+  /// A stylised/illustrated face. Detected, but the classifier has not been
+  /// validated for this media type, so no REAL/A.I. label is given.
+  unsupported,
+
+  /// Detected but not classified (too small to be reliable, or over the
+  /// per-image face limit). [FaceFinding.note] says which.
+  notClassified,
+
+  /// Classification was attempted and the model run failed for this face.
+  failed,
+}
+
+/// The overall scene summary derived from the individual faces.
+enum SceneVerdict {
+  /// Every classified supported face was REAL.
+  allReal,
+
+  /// Every classified supported face was A.I.
+  allAi,
+
+  /// Supported faces received different outcomes.
+  mixed,
+
+  /// Supported faces were found but the model was not decisive.
+  inconclusive,
+
+  /// Only stylised artwork was found; the classifier cannot evaluate it.
+  unsupportedIllustration,
+
+  /// No supported facial region was found at all.
+  noSupportedFace,
+}
+
+/// One detected face region and what happened to it.
+class FaceFinding {
+  /// 1-based position in reading order, stable for display ("Face 2").
+  final int index;
+
+  /// The detector's box in decoded-frame coordinates.
+  final BoxRect rect;
+
+  /// The square region of interest cropped for the model, or null when the face
+  /// was not classified.
+  final BoxRect? roi;
+
+  final FaceKind kind;
+  final FaceVerdict verdict;
+
+  /// P(A.I.) straight from the sigmoid output, when the model ran.
+  final double? fakeProbability;
+
+  /// Plain technical reason for non-classified / failed faces.
+  final String note;
+
+  const FaceFinding({
+    required this.index,
+    required this.rect,
+    required this.kind,
+    required this.verdict,
+    this.roi,
+    this.fakeProbability,
+    this.note = '',
+  });
+
+  bool get isHuman => kind == FaceKind.human;
+
+  /// Probability of the predicted class (or the larger side when undecided).
+  double? get confidence {
+    final p = fakeProbability;
+    if (p == null) return null;
+    return p >= 0.5 ? p : 1.0 - p;
+  }
+
+  /// Short user-facing tag: REAL, A.I., INCONCLUSIVE, ILLUSTRATION, SKIPPED, ERROR.
+  String get label => switch (verdict) {
+        FaceVerdict.real => 'REAL',
+        FaceVerdict.ai => 'A.I.',
+        FaceVerdict.inconclusive => 'INCONCLUSIVE',
+        FaceVerdict.unsupported => 'ILLUSTRATION',
+        FaceVerdict.notClassified => 'NOT CLASSIFIED',
+        FaceVerdict.failed => 'ERROR',
+      };
+
+  Map<String, dynamic> toJson() => {
+        'i': index,
+        'r': rect.toJson(),
+        if (roi != null) 'roi': roi!.toJson(),
+        'k': kind.name,
+        'v': verdict.name,
+        if (fakeProbability != null) 'p': fakeProbability,
+        if (note.isNotEmpty) 'n': note,
+      };
+
+  factory FaceFinding.fromJson(Map<dynamic, dynamic> json) => FaceFinding(
+        index: (json['i'] as num?)?.toInt() ?? 0,
+        rect: json['r'] is Map
+            ? BoxRect.fromJson(json['r'] as Map)
+            : const BoxRect(0, 0, 0, 0),
+        roi: json['roi'] is Map ? BoxRect.fromJson(json['roi'] as Map) : null,
+        kind: FaceKind.values.firstWhere(
+          (k) => k.name == json['k'],
+          orElse: () => FaceKind.human,
+        ),
+        verdict: FaceVerdict.values.firstWhere(
+          (v) => v.name == json['v'],
+          orElse: () => FaceVerdict.failed,
+        ),
+        fakeProbability: (json['p'] as num?)?.toDouble(),
+        note: json['n'] as String? ?? '',
+      );
+}
+
+/// Pure aggregation of per-face outcomes into the scene summary. Kept here so
+/// the rule is testable without any plugin and cannot drift between the
+/// pipeline and the UI.
+///
+/// Rules (only supported/human faces that were actually classified count):
+///  - no faces at all                      → [SceneVerdict.noSupportedFace]
+///  - only stylised faces                  → [SceneVerdict.unsupportedIllustration]
+///  - supported faces but none classified  → [SceneVerdict.inconclusive]
+///  - two or more distinct outcomes        → [SceneVerdict.mixed]
+///  - a single outcome                     → allReal / allAi / inconclusive
+SceneVerdict summariseScene(List<FaceFinding> faces) {
+  if (faces.isEmpty) return SceneVerdict.noSupportedFace;
+  final human = faces.where((f) => f.isHuman).toList();
+  if (human.isEmpty) return SceneVerdict.unsupportedIllustration;
+
+  final outcomes = <FaceVerdict>{
+    for (final f in human)
+      if (f.verdict == FaceVerdict.real ||
+          f.verdict == FaceVerdict.ai ||
+          f.verdict == FaceVerdict.inconclusive)
+        f.verdict,
+  };
+  if (outcomes.isEmpty) return SceneVerdict.inconclusive;
+  if (outcomes.length > 1) return SceneVerdict.mixed;
+  return switch (outcomes.first) {
+    FaceVerdict.real => SceneVerdict.allReal,
+    FaceVerdict.ai => SceneVerdict.allAi,
+    _ => SceneVerdict.inconclusive,
+  };
+}
+
 /// The framing a single image analysis actually ran on.
 class AnalysisFraming {
   /// Decoded frame size, AFTER EXIF rotation, i.e. the coordinate space every
@@ -60,8 +226,9 @@ class AnalysisFraming {
   final int frameWidth;
   final int frameHeight;
 
-  /// How many faces the detector reported, including the zero case — the
-  /// difference between "1 face" and "0 faces" is the whole diagnostic.
+  /// How many faces the detectors reported (human + stylised), including the
+  /// zero case — the difference between "1 face" and "0 faces" is the whole
+  /// diagnostic.
   final int faceCount;
 
   /// The largest detected face, or null when none was usable.
@@ -74,6 +241,10 @@ class AnalysisFraming {
   /// so it must stay a plain technical phrase and never a verdict.
   final String note;
 
+  /// Every detected face with its own region and outcome. Empty for video and
+  /// for legacy records saved before multi-face analysis existed.
+  final List<FaceFinding> faces;
+
   const AnalysisFraming({
     required this.frameWidth,
     required this.frameHeight,
@@ -81,7 +252,10 @@ class AnalysisFraming {
     this.faceRect,
     this.analysedRect,
     this.note = '',
+    this.faces = const [],
   });
+
+  bool get hasFaceFindings => faces.isNotEmpty;
 
   bool get cropApplied => analysedRect != null && analysedRect!.isValid;
   bool get faceFound => faceRect != null && faceRect!.isValid;
@@ -114,6 +288,7 @@ class AnalysisFraming {
         'face': faceRect?.toJson(),
         'crop': analysedRect?.toJson(),
         'note': note,
+        if (faces.isNotEmpty) 'faces': faces.map((f) => f.toJson()).toList(),
       };
 
   /// Legacy history records were saved before this existed and carry no
@@ -131,5 +306,11 @@ class AnalysisFraming {
             ? BoxRect.fromJson(json['crop'] as Map)
             : null,
         note: json['note'] as String? ?? '',
+        faces: json['faces'] is List
+            ? [
+                for (final f in json['faces'] as List)
+                  if (f is Map) FaceFinding.fromJson(f),
+              ]
+            : const [],
       );
 }

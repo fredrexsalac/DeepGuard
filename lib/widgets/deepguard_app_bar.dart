@@ -39,11 +39,10 @@ class DeepGuardAppBar extends StatelessWidget implements PreferredSizeWidget {
                       width: 1,
                     ),
                   ),
-                  child: const Center(
-                    child: Icon(
-                      Icons.shield_rounded,
-                      size: 16,
-                      color: Colors.white,
+                  child: ClipOval(
+                    child: Image.asset(
+                      'assets/images/deepguard_logo.png',
+                      fit: BoxFit.cover,
                     ),
                   ),
                 ),

@@ -157,6 +157,71 @@ class MediaProvenanceService {
     return s.toString();
   }
 
+  /// Strips compressed JPEG entropy-coded scan data (`SOS` 0xFFDA .. `EOI`
+  /// 0xFFD9) so high-entropy image payload bytes cannot falsely match short
+  /// provenance keywords, while preserving all APP/EXIF/XMP/COM headers and
+  /// any trailing C2PA blocks after EOI.
+  String _stripJpegScanData(List<int> bytes) {
+    if (bytes.length < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) {
+      return latin1.decode(bytes, allowInvalid: true);
+    }
+
+    var sosIndex = -1;
+    var i = 2;
+    while (i + 3 < bytes.length) {
+      if (bytes[i] != 0xFF) {
+        i++;
+        continue;
+      }
+      while (i < bytes.length && bytes[i] == 0xFF) {
+        i++;
+      }
+      if (i >= bytes.length) break;
+      final marker = bytes[i];
+      i++;
+
+      // Standalone markers (TEM, RST0..7, SOI, EOI) have no length field.
+      if (marker == 0x00 ||
+          marker == 0x01 ||
+          marker == 0xD8 ||
+          marker == 0xD9 ||
+          (marker >= 0xD0 && marker <= 0xD7)) {
+        continue;
+      }
+
+      if (marker == 0xDA) {
+        // Start of Scan: everything from here to EOI is compressed pixels.
+        sosIndex = i - 2;
+        break;
+      }
+
+      if (i + 1 >= bytes.length) break;
+      final segLen = (bytes[i] << 8) | bytes[i + 1];
+      if (segLen < 2) break;
+      i += segLen;
+    }
+
+    if (sosIndex < 0) {
+      return latin1.decode(bytes, allowInvalid: true);
+    }
+
+    // Find EOI (0xFF 0xD9) after SOS so trailing C2PA/MPF blocks are kept.
+    var eoiAfter = bytes.length;
+    for (var j = bytes.length - 2; j > sosIndex; j--) {
+      if (bytes[j] == 0xFF && bytes[j + 1] == 0xD9) {
+        eoiAfter = j + 2;
+        break;
+      }
+    }
+
+    final headerPart = latin1.decode(bytes.sublist(0, sosIndex), allowInvalid: true);
+    if (eoiAfter < bytes.length) {
+      final tailPart = latin1.decode(bytes.sublist(eoiAfter), allowInvalid: true);
+      return '$headerPart $tailPart';
+    }
+    return headerPart;
+  }
+
   /// Inspects [filePath] and extracts digital provenance evidence.
   Future<ProvenanceReport> analyzeFile(String filePath) async {
     final file = File(filePath);
@@ -175,7 +240,7 @@ class MediaProvenanceService {
       final headEnd = length > window ? window : length;
       final headBytes =
           await file.openRead(0, headEnd).expand((b) => b).toList();
-      final rawHead = latin1.decode(headBytes, allowInvalid: true);
+      final rawHead = _stripJpegScanData(headBytes);
 
       final bool readTail = length > headEnd + window;
       final rawTail = readTail
@@ -234,12 +299,29 @@ class MediaProvenanceService {
       const aiSignatures = <String, List<String>>{
         'ChatGPT / DALL-E (OpenAI)': [
           'dall-e', 'dall·e', 'dalle', 'openai', 'com.openai.', 'chatgpt',
+          'sora',
           // Images edited/generated inside ChatGPT carry these in C2PA/XMP or
           // the Software tag instead of a DALL·E string.
           'gpt-image-1', 'gpt-image', 'gpt-4o', 'image_gen',
         ],
         'Google Gemini / Imagen (SynthID)': [
-          'gemini', 'imagen', 'synthid', 'google deepmind', 'googlegemini',
+          'gemini', 'imagen', 'google veo', 'veo 2', 'veo 3', 'synthid',
+          'google deepmind', 'googlegemini',
+        ],
+        'Grok / Aurora (xAI)': [
+          'grok', 'x.ai', 'grok-2', 'grok-3', 'grok-image',
+        ],
+        'Claude / Anthropic': [
+          'anthropic', 'claude',
+        ],
+        'Runway': [
+          'runwayml', 'runway gen-2', 'runway gen-3', 'gen-3 alpha',
+        ],
+        'Kling AI': [
+          'klingai', 'kling ai', 'kuaishou',
+        ],
+        'Luma / Pika / HeyGen': [
+          'lumalabs', 'luma dream machine', 'pika.art', 'pikalabs', 'heygen',
         ],
         'Stable Diffusion (A1111 / ComfyUI)': [
           'negative prompt:', 'comfyui', 'novelai', 'stable diffusion',
@@ -276,7 +358,22 @@ class MediaProvenanceService {
           'DALL·E 3 / GPT-4o image output (OpenAI)', 'Diffusion',
         ],
         'Google Gemini / Imagen (SynthID)': [
-          'Imagen / Gemini image model (Google)', 'Diffusion',
+          'Imagen / Gemini / Veo model (Google)', 'Diffusion',
+        ],
+        'Grok / Aurora (xAI)': [
+          'Grok / Aurora generative model (xAI)', 'Diffusion / Autoregressive',
+        ],
+        'Claude / Anthropic': [
+          'Claude / Anthropic media output', 'Generative AI',
+        ],
+        'Runway': [
+          'Runway Gen-2 / Gen-3 video model', 'Diffusion (Video)',
+        ],
+        'Kling AI': [
+          'Kling AI video model', 'Diffusion (Video)',
+        ],
+        'Luma / Pika / HeyGen': [
+          'Luma / Pika / HeyGen AI video model', 'Diffusion (Video)',
         ],
         'Midjourney': ['Midjourney V6 (Midjourney Inc.)', 'Diffusion'],
         'Adobe Firefly': ['Adobe Firefly image model', 'Diffusion'],
@@ -302,6 +399,11 @@ class MediaProvenanceService {
       const aiVendorOrder = <String>[
         'ChatGPT / DALL-E (OpenAI)',
         'Google Gemini / Imagen (SynthID)',
+        'Grok / Aurora (xAI)',
+        'Claude / Anthropic',
+        'Runway',
+        'Kling AI',
+        'Luma / Pika / HeyGen',
         'Midjourney',
         'Adobe Firefly',
         'FLUX (Black Forest Labs)',
@@ -427,10 +529,22 @@ class MediaProvenanceService {
           detectedApp = 'CapCut Video Editor';
           category = 'Image Editor';
           evidence.add('CapCut encoder/project metadata found');
-        } else if (_hasSig(textHeader, 'tiktok')) {
+        } else if (_hasSig(textHeader, 'tiktok') ||
+            _hasSig(textHeader, 'bytedance') ||
+            _hasSig(textHeader, 'musical.ly') ||
+            _hasSig(textHeader, 'douyin') ||
+            _hasSig(textHeader, 'snaptik') ||
+            _hasSig(textHeader, 'ssstik')) {
           detectedApp = 'TikTok Media Pipeline';
           category = 'Image Editor';
           evidence.add('TikTok compression or media signature found');
+        } else if (_hasSig(textHeader, 'screenshot') ||
+            _hasSig(textHeader, 'screencapture') ||
+            _hasSig(textHeader, 'screen_capture') ||
+            _hasSig(textHeader, 'screen-capture')) {
+          detectedApp = 'Device Screen Capture';
+          category = 'Web / Social Media';
+          evidence.add('Embedded screen-capture metadata tag found');
         }
       }
 
@@ -484,11 +598,21 @@ class MediaProvenanceService {
           ['mrd_', 'messenger'],
           ['telegram'],
           ['twitter', 'twimg'],
-          ['tiktok'],
+          ['tiktok', 'snaptik', 'ssstik', 'douyin'],
           ['chrome', 'firefox', 'opera', 'msedge', 'brave', 'vivaldi',
             'samsunginternet', 'samsung internet', 'ucbrowser', 'uc downloads',
             'safari'],
-          ['screenshot', 'screen_shot', 'screen-capture', 'screen_capture'],
+          [
+            'screenshot',
+            'screen_shot',
+            'screen-capture',
+            'screen_capture',
+            'screenrecording',
+            'screen_recording',
+            'screen-recording',
+            'screen record',
+            'livestream',
+          ],
           // Generic web/browser download naming (lowest specificity, checked
           // last). Browsers rarely record their identity, so this only flags
           // that the file looks like a downloaded web image.

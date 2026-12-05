@@ -7,6 +7,16 @@ enum MediaType { image, video }
 enum PredictionStatus { pending, processing, completed, error }
 enum DetectionResult { authentic, manipulated }
 
+/// Distinct failure / non-evaluative outcome categories so a valid image with
+/// no supported face is never presented as corrupted media.
+enum FailureCategory {
+  corruptedMedia,
+  unsupportedFileType,
+  noSupportedFace,
+  detectionFailed,
+  inferenceFailed,
+}
+
 class PredictionResult {
   final String id;
   final String? filePath;
@@ -15,6 +25,8 @@ class PredictionResult {
   final DetectionResult? result;
   final double confidence;
   final String? errorMessage;
+  final FailureCategory? failureCategory;
+  final SceneVerdict? sceneVerdict;
   final DateTime timestamp;
 
   /// What the classifier was actually shown — the detected face and the square
@@ -34,6 +46,8 @@ class PredictionResult {
     this.result,
     this.confidence = 0.0,
     this.errorMessage,
+    this.failureCategory,
+    this.sceneVerdict,
     this.framing,
     this.gradCam,
     DateTime? timestamp,
@@ -41,9 +55,41 @@ class PredictionResult {
 
   double get confidencePercentage => confidence * 100;
 
-  /// User-facing classification label: REAL or A.I.
+  /// Effective scene verdict derived from explicit [sceneVerdict] or [framing].
+  SceneVerdict? get effectiveSceneVerdict {
+    if (sceneVerdict != null) return sceneVerdict;
+    if (framing != null && framing!.faces.isNotEmpty) {
+      return summariseScene(framing!.faces);
+    }
+    return null;
+  }
+
+  /// User-facing classification label.
   String get resultLabel {
+    final sv = effectiveSceneVerdict;
+    if (sv == SceneVerdict.noSupportedFace) return 'NO FACE DETECTED';
+    if (sv == SceneVerdict.unsupportedIllustration) return 'UNSUPPORTED';
+    if (sv == SceneVerdict.inconclusive) return 'INCONCLUSIVE';
+    if (sv == SceneVerdict.mixed) return 'MIXED';
+    if (status == PredictionStatus.error) return 'FAILED';
     if (result == null) return 'Pending';
+    return result == DetectionResult.authentic ? 'AUTHENTIC' : 'MANIPULATED';
+  }
+
+  /// Human-readable overall scene summary for multi-face & non-binary outcomes.
+  String get sceneSummaryLabel {
+    final sv = effectiveSceneVerdict;
+    if (sv != null) {
+      return switch (sv) {
+        SceneVerdict.allReal => 'All REAL',
+        SceneVerdict.allAi => 'All A.I.',
+        SceneVerdict.mixed => 'Mixed',
+        SceneVerdict.inconclusive => 'Inconclusive',
+        SceneVerdict.unsupportedIllustration => 'Unsupported illustration',
+        SceneVerdict.noSupportedFace => 'No supported face detected',
+      };
+    }
+    if (status == PredictionStatus.error) return 'Analysis error';
     return result == DetectionResult.authentic ? 'REAL' : 'A.I.';
   }
 
@@ -110,6 +156,8 @@ class PredictionResult {
     DetectionResult? result,
     double? confidence,
     String? errorMessage,
+    FailureCategory? failureCategory,
+    SceneVerdict? sceneVerdict,
     AnalysisFraming? framing,
     GradCamEvidence? gradCam,
     DateTime? timestamp,
@@ -122,6 +170,8 @@ class PredictionResult {
       result: result ?? this.result,
       confidence: confidence ?? this.confidence,
       errorMessage: errorMessage ?? this.errorMessage,
+      failureCategory: failureCategory ?? this.failureCategory,
+      sceneVerdict: sceneVerdict ?? this.sceneVerdict,
       framing: framing ?? this.framing,
       gradCam: gradCam ?? this.gradCam,
       timestamp: timestamp ?? this.timestamp,

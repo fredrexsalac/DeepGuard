@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 
 import '../models/analysis_framing.dart';
+import '../models/gradcam_evidence.dart';
 import '../theme/app_theme.dart';
+import 'gradcam_heatmap_overlay.dart';
 
 /// FramingEvidenceOverlay
 ///
@@ -13,6 +15,8 @@ import '../theme/app_theme.dart';
 /// show WHERE manipulation was found.
 class FramingEvidenceOverlay extends StatelessWidget {
   final AnalysisFraming? framing;
+  final GradCamEvidence? gradCam;
+  final bool showFramingBoxes;
   final Widget child;
 
   /// The analysed square. Sky cyan rather than green/red so it never implies a verdict.
@@ -24,13 +28,25 @@ class FramingEvidenceOverlay extends StatelessWidget {
   const FramingEvidenceOverlay({
     super.key,
     required this.framing,
+    this.gradCam,
+    this.showFramingBoxes = true,
     required this.child,
   });
 
   @override
   Widget build(BuildContext context) {
     final f = framing;
-    if (f == null || f.frameWidth <= 0 || f.frameHeight <= 0) return child;
+    if (f == null || f.frameWidth <= 0 || f.frameHeight <= 0) {
+      if (gradCam != null && gradCam!.heatmap.isNotEmpty) {
+        return GradCamHeatmapOverlay(
+          heatmap: gradCam!.heatmap,
+          width: gradCam!.width,
+          height: gradCam!.height,
+          child: child,
+        );
+      }
+      return child;
+    }
 
     return LayoutBuilder(builder: (context, c) {
       if (c.maxWidth <= 0 || c.maxHeight <= 0) return child;
@@ -57,6 +73,8 @@ class FramingEvidenceOverlay extends StatelessWidget {
               child: CustomPaint(
                 painter: _FramingPainter(
                   framing: f,
+                  gradCam: gradCam,
+                  showFramingBoxes: showFramingBoxes,
                   imageRect: imageRect,
                   scale: dest.width / src.width,
                 ),
@@ -71,11 +89,15 @@ class FramingEvidenceOverlay extends StatelessWidget {
 
 class _FramingPainter extends CustomPainter {
   final AnalysisFraming framing;
+  final GradCamEvidence? gradCam;
+  final bool showFramingBoxes;
   final Rect imageRect;
   final double scale;
 
   const _FramingPainter({
     required this.framing,
+    this.gradCam,
+    this.showFramingBoxes = true,
     required this.imageRect,
     required this.scale,
   });
@@ -91,6 +113,43 @@ class _FramingPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final analysed = imageRect.intersect(_map(framing.analysedBox));
     if (analysed.isEmpty) return;
+
+    if (gradCam != null && gradCam!.heatmap.isNotEmpty) {
+      paintGradCamInRect(
+        canvas,
+        analysed,
+        gradCam!.heatmap,
+        gradCam!.width,
+        gradCam!.height,
+      );
+    }
+
+    if (!showFramingBoxes) return;
+
+    // Multi-face mode: paint every detected face box with its index and verdict.
+    if (framing.faces.isNotEmpty) {
+      for (final f in framing.faces) {
+        if (!f.rect.isValid) continue;
+        final mapped = imageRect.intersect(_map(f.rect));
+        if (mapped.isEmpty) continue;
+        final color = _colorForVerdict(f.verdict);
+        canvas.drawRect(
+          mapped,
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2.0
+            ..color = color,
+        );
+        _label(
+          canvas,
+          mapped,
+          'F${f.index} · ${f.label}',
+          color,
+          inside: true,
+        );
+      }
+      return;
+    }
 
     final coversFrame = analysed.width >= imageRect.width - 0.5 &&
         analysed.height >= imageRect.height - 0.5;
@@ -173,9 +232,19 @@ class _FramingPainter extends CustomPainter {
     tp.paint(canvas, offset);
   }
 
+  static Color _colorForVerdict(FaceVerdict v) => switch (v) {
+        FaceVerdict.real => const Color(0xFF22C55E),
+        FaceVerdict.ai => const Color(0xFFEF4444),
+        FaceVerdict.inconclusive => const Color(0xFFF59E0B),
+        FaceVerdict.unsupported => const Color(0xFFA855F7),
+        FaceVerdict.notClassified || FaceVerdict.failed => const Color(0xFF94A3B8),
+      };
+
   @override
   bool shouldRepaint(_FramingPainter old) =>
       old.framing != framing ||
+      old.gradCam != gradCam ||
+      old.showFramingBoxes != showFramingBoxes ||
       old.imageRect != imageRect ||
       old.scale != scale;
 }
@@ -199,21 +268,17 @@ class FramingEvidenceLegend extends StatelessWidget {
     final palette = DeepGuardPalette.of(context);
     final textColor = palette.textSecondary;
 
-    final whatHappened = f.cropApplied
-        ? '${f.faceCount} face${f.faceCount == 1 ? '' : 's'} found. '
-            'A ${f.analysedBox.width}x${f.analysedBox.height} px square '
-            '(${f.coveragePercent.toStringAsFixed(1)}% of the frame) was '
-            'cropped and resized to 128x128 — the only pixels the classifier '
-            'received.'
-        : f.faceFound
-            ? 'A face was found but already fills the frame, so nothing was '
-                'cropped. The whole ${f.frameWidth}x${f.frameHeight} image was '
-                'resized to 128x128.'
-            : 'No face was found, so the entire '
-                '${f.frameWidth}x${f.frameHeight} frame was resized to 128x128. '
-                'A subject that occupies a few percent of the image reaches the '
-                'model as a few pixels, which is outside the framing it was '
-                'trained on.';
+    final whatHappened = f.faces.isNotEmpty
+        ? '${f.faces.length} face${f.faces.length == 1 ? '' : 's'} detected · '
+            '${f.faces.where((x) => x.isHuman).length} human, '
+            '${f.faces.where((x) => !x.isHuman).length} stylized.'
+        : f.cropApplied
+            ? '${f.faceCount} face${f.faceCount == 1 ? '' : 's'} found · '
+                '${f.analysedBox.width}x${f.analysedBox.height} crop '
+                '(${f.coveragePercent.toStringAsFixed(0)}%) → 224x224.'
+            : f.faceFound
+                ? 'Face fills frame · ${f.frameWidth}x${f.frameHeight} → 224x224.'
+                : 'No face was found · whole ${f.frameWidth}x${f.frameHeight} frame → 224x224.';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -222,20 +287,27 @@ class FramingEvidenceLegend extends StatelessWidget {
         Wrap(
           spacing: 14,
           runSpacing: 6,
-          children: [
-            _key(
-              FramingEvidenceOverlay.analysedColor,
-              'region analysed',
-              palette,
-            ),
-            _key(
-              palette.isDark
-                  ? FramingEvidenceOverlay.faceColor
-                  : palette.brandNavy,
-              'face located',
-              palette,
-            ),
-          ],
+          children: f.faces.isNotEmpty
+              ? [
+                  _key(const Color(0xFF22C55E), 'REAL', palette),
+                  _key(const Color(0xFFEF4444), 'A.I.', palette),
+                  _key(const Color(0xFFF59E0B), 'Inconclusive', palette),
+                  _key(const Color(0xFFA855F7), 'Illustration', palette),
+                ]
+              : [
+                  _key(
+                    FramingEvidenceOverlay.analysedColor,
+                    'region analysed',
+                    palette,
+                  ),
+                  _key(
+                    palette.isDark
+                        ? FramingEvidenceOverlay.faceColor
+                        : palette.brandNavy,
+                    'face located',
+                    palette,
+                  ),
+                ],
         ),
         const SizedBox(height: 8),
         Text(
@@ -248,9 +320,7 @@ class FramingEvidenceLegend extends StatelessWidget {
         ),
         const SizedBox(height: 6),
         Text(
-          'These marks show what was looked at. They do not locate '
-          'manipulation — the classifier returns one verdict for the whole '
-          'square, so no region here should be read as the affected area.',
+          'They do not locate manipulation.',
           style: TextStyle(
             color: palette.textMuted,
             fontSize: 13,

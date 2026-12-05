@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import '../models/gradcam_evidence.dart';
@@ -48,6 +49,25 @@ class GradCamHeatmapOverlay extends StatelessWidget {
   }
 }
 
+/// Exposes [paintGradCamInRect] for aligning a Grad-CAM grid inside custom
+/// coordinate overlays such as [FramingEvidenceOverlay].
+void paintGradCamInRect(
+  Canvas canvas,
+  Rect targetRect,
+  List<double> heatmap,
+  int gridW,
+  int gridH, {
+  double opacity = 0.58,
+}) =>
+    _GradCamPainter.paintInRect(
+      canvas,
+      targetRect,
+      heatmap,
+      gridW,
+      gridH,
+      opacity: opacity,
+    );
+
 class _GradCamPainter extends CustomPainter {
   final List<double> heatmap;
   final int gridW;
@@ -64,7 +84,7 @@ class _GradCamPainter extends CustomPainter {
   /// Maps normalized activation `v` in `[0.0, 1.0]` to an intuitive
   /// transparency-weighted Jet colormap so low-activation background stays clear
   /// while high-gradient model focus glows amber-red.
-  static Color _heatColor(double v, double maxOpacity) {
+  static Color heatColor(double v, double maxOpacity) {
     final t = v.clamp(0.0, 1.0);
     if (t < 0.08) return Colors.transparent;
 
@@ -97,11 +117,24 @@ class _GradCamPainter extends CustomPainter {
     );
   }
 
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (size.width <= 0 || size.height <= 0) return;
-    final cellW = size.width / gridW;
-    final cellH = size.height / gridH;
+  /// Paints a `[gridW x gridH]` Grad-CAM heatmap directly inside [targetRect].
+  static void paintInRect(
+    Canvas canvas,
+    Rect targetRect,
+    List<double> heatmap,
+    int gridW,
+    int gridH, {
+    double opacity = 0.58,
+  }) {
+    if (targetRect.width <= 0 ||
+        targetRect.height <= 0 ||
+        gridW <= 0 ||
+        gridH <= 0 ||
+        heatmap.length != gridW * gridH) {
+      return;
+    }
+    final cellW = targetRect.width / gridW;
+    final cellH = targetRect.height / gridH;
     final paint = Paint()..style = PaintingStyle.fill;
 
     for (var y = 0; y < gridH; y++) {
@@ -109,11 +142,11 @@ class _GradCamPainter extends CustomPainter {
       for (var x = 0; x < gridW; x++) {
         final v = heatmap[rowOffset + x];
         if (v < 0.08) continue;
-        paint.color = _heatColor(v, opacity);
+        paint.color = heatColor(v, opacity);
         canvas.drawRect(
           Rect.fromLTWH(
-            x * cellW,
-            y * cellH,
+            targetRect.left + x * cellW,
+            targetRect.top + y * cellH,
             cellW + 0.6,
             cellH + 0.6,
           ),
@@ -121,6 +154,19 @@ class _GradCamPainter extends CustomPainter {
         );
       }
     }
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.width <= 0 || size.height <= 0) return;
+    paintInRect(
+      canvas,
+      Offset.zero & size,
+      heatmap,
+      gridW,
+      gridH,
+      opacity: opacity,
+    );
   }
 
   @override
@@ -205,8 +251,8 @@ class _GradCamSectionState extends State<GradCamSection> {
           const SizedBox(height: 6),
           Text(
             widget.isVideo
-                ? 'Top ${gc.topVideoFrames.length} most influential frames selected out of 10 sampled frames based on model gradients (${gc.layerName}) for the ${gc.targetLabel} verdict.'
-                : 'Regions in the analyzed 128×128 input with the strongest positive gradient (${gc.layerName}) supporting the ${gc.targetLabel} verdict.',
+                ? 'Top ${gc.topVideoFrames.length} of 16 frames (${gc.layerName}) for ${gc.targetLabel}.'
+                : 'Model focus (${gc.layerName}) for ${gc.targetLabel}.',
             style: TextStyle(
               color: palette.textSecondary,
               fontSize: 13.5,
@@ -394,6 +440,145 @@ class _VideoGradCamTile extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Opens a focused single-image modal showing the real model-prescribed
+/// Grad-CAM Evidence (for image analysis, the 128×128 analyzed crop/frame; for
+/// video analysis, the top-ranked key frame out of 10).
+Future<void> showGradCamEvidenceDialog(
+  BuildContext context, {
+  required GradCamEvidence gradCam,
+  String? fallbackFilePath,
+}) {
+  return showDialog<void>(
+    context: context,
+    builder: (dlgCtx) => _GradCamEvidenceDialog(
+      gradCam: gradCam,
+      fallbackFilePath: fallbackFilePath,
+    ),
+  );
+}
+
+class _GradCamEvidenceDialog extends StatefulWidget {
+  final GradCamEvidence gradCam;
+  final String? fallbackFilePath;
+
+  const _GradCamEvidenceDialog({
+    required this.gradCam,
+    this.fallbackFilePath,
+  });
+
+  @override
+  State<_GradCamEvidenceDialog> createState() => _GradCamEvidenceDialogState();
+}
+
+class _GradCamEvidenceDialogState extends State<_GradCamEvidenceDialog> {
+  bool _showOverlay = true;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = DeepGuardPalette.of(context);
+    final gc = widget.gradCam;
+    final topFrame =
+        gc.topVideoFrames.isNotEmpty ? gc.topVideoFrames.first : null;
+    final Uint8List? memoryBytes =
+        topFrame?.thumbnailBytes ?? gc.analyzedCropBytes;
+    final fallbackFile =
+        widget.fallbackFilePath != null && widget.fallbackFilePath!.isNotEmpty
+            ? File(widget.fallbackFilePath!)
+            : null;
+    final heatmap = topFrame?.heatmap ?? gc.heatmap;
+
+    Widget imageWidget;
+    if (memoryBytes != null) {
+      imageWidget = Image.memory(memoryBytes, fit: BoxFit.cover);
+    } else if (fallbackFile != null && fallbackFile.existsSync()) {
+      imageWidget = Image.file(fallbackFile, fit: BoxFit.contain);
+    } else {
+      imageWidget = const SizedBox.expand();
+    }
+
+    return AlertDialog(
+      backgroundColor: palette.surface,
+      title: Row(
+        children: [
+          Expanded(
+            child: Semantics(
+              header: true,
+              child: Text(
+                'Grad-CAM Evidence',
+                style: TextStyle(
+                  color: palette.textPrimary,
+                  fontSize: 18,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ),
+          FilterChip(
+            selected: _showOverlay,
+            onSelected: (v) => setState(() => _showOverlay = v),
+            label: Text(_showOverlay ? 'On' : 'Off'),
+            avatar: Icon(
+              Icons.gradient_rounded,
+              size: 16,
+              color:
+                  _showOverlay ? palette.primaryText : palette.textSecondary,
+            ),
+          ),
+        ],
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              topFrame != null
+                  ? 'Top Key Frame ${topFrame.frameIndex + 1}/${topFrame.totalFrames} · Target: ${gc.targetLabel} (${gc.layerName})'
+                  : 'Target: ${gc.targetLabel} · Layer: ${gc.layerName}',
+              style: TextStyle(
+                color: palette.textSecondary,
+                fontSize: 13.5,
+                height: 1.35,
+              ),
+            ),
+            const SizedBox(height: 12),
+            AspectRatio(
+              aspectRatio: 1,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(12),
+                child: Container(
+                  color: palette.brandNavy,
+                  child: Semantics(
+                    image: true,
+                    label:
+                        'Single-image Grad-CAM evidence highlighting model focus for ${gc.targetLabel}.',
+                    child: _showOverlay
+                        ? GradCamHeatmapOverlay(
+                            heatmap: heatmap,
+                            width: gc.width,
+                            height: gc.height,
+                            child: imageWidget,
+                          )
+                        : imageWidget,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            _ColorScaleLegend(palette: palette),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Close'),
+        ),
+      ],
     );
   }
 }

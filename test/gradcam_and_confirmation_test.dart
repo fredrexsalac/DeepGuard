@@ -71,7 +71,7 @@ void main() {
           w.image is AssetImage &&
           (w.image as AssetImage).assetName == 'assets/images/deepguard_logo.png',
     );
-    expect(logoFinder, findsOneWidget);
+    expect(logoFinder, findsNWidgets(2));
   });
 
   testWidgets(
@@ -150,7 +150,7 @@ void main() {
   test('GradCamEvidence round-trips through HistoryEntry JSON cleanly', () {
     final heatmap = List<double>.generate(64 * 64, (i) => (i % 64) / 63.0);
     final evidence = GradCamEvidence(
-      targetLabel: 'A.I.',
+      targetLabel: 'MANIPULATED',
       heatmap: heatmap,
       analyzedCropPngBase64: sampleCropB64,
       topVideoFrames: [
@@ -192,7 +192,7 @@ void main() {
       jsonDecode(jsonEncode(entry.toJson())) as Map<String, dynamic>,
     );
     expect(decoded.gradCam, isNotNull);
-    expect(decoded.gradCam!.targetLabel, 'A.I.');
+    expect(decoded.gradCam!.targetLabel, 'MANIPULATED');
     expect(decoded.gradCam!.heatmap.length, 64 * 64);
     expect(decoded.gradCam!.topVideoFrames.length, 3);
     expect(decoded.gradCam!.topVideoFrames.first.frameIndex, 2);
@@ -216,7 +216,7 @@ void main() {
             result: DetectionResult.manipulated,
             confidence: 0.91,
             gradCam: GradCamEvidence(
-              targetLabel: 'A.I.',
+              targetLabel: 'MANIPULATED',
               heatmap: heatmap,
               analyzedCropPngBase64: sampleCropB64,
             ),
@@ -228,6 +228,17 @@ void main() {
       ),
     );
     await tester.pump(const Duration(milliseconds: 150));
+
+    expect(find.text('View Grad-CAM Evidence'), findsOneWidget);
+    await tester.ensureVisible(find.text('View Grad-CAM Evidence'));
+    await tester.pump();
+    await tester.tap(find.text('View Grad-CAM Evidence'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text('Grad-CAM Evidence'), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
 
     expect(find.text('Grad-CAM Model Explanation'), findsOneWidget);
     expect(find.text('Heatmap On'), findsOneWidget);
@@ -250,7 +261,7 @@ void main() {
             result: DetectionResult.authentic,
             confidence: 0.84,
             gradCam: GradCamEvidence(
-              targetLabel: 'REAL',
+              targetLabel: 'AUTHENTIC',
               heatmap: heatmap,
               topVideoFrames: [
                 VideoFrameGradCam(
@@ -292,6 +303,42 @@ void main() {
     expect(find.textContaining('Top #1'), findsOneWidget);
     expect(find.textContaining('Top #2'), findsOneWidget);
     expect(find.textContaining('Top #3'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('ResultScreen displays FAILED classification when no human face is detected',
+      (tester) async {
+    final failedResult = PredictionResult(
+      id: 'no-face-1',
+      filePath: sampleImg.path,
+      mediaType: MediaType.image,
+      status: PredictionStatus.error,
+      errorMessage:
+          'No human face or subject was detected in this image. DeepGuard requires a face-centric image to evaluate authenticity.',
+    );
+    expect(failedResult.resultLabel, 'FAILED');
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: DeepGuardTheme.lightTheme,
+        home: ResultScreen(
+          result: failedResult,
+          filePath: sampleImg.path,
+          onAnalyzeAnother: () {},
+          onGoHome: () {},
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 150));
+
+    expect(find.text('FAILED'), findsOneWidget);
+    expect(find.text('Analysis Failed'), findsOneWidget);
+    expect(
+      find.textContaining('No human face or subject was detected'),
+      findsOneWidget,
+    );
+    expect(find.text('View Grad-CAM Evidence'), findsNothing);
+    expect(find.text('Origin & Digital Provenance'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 }

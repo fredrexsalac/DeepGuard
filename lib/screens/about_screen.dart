@@ -225,12 +225,12 @@ class AboutScreen extends StatelessWidget {
   Widget _pipelineCard(DeepGuardPalette palette) {
     const stages = [
       'Media Selection & Validation',
-      'Preprocessing & Face Framing (Image) / 10-Frame Sampling (Video)',
+      'Preprocessing & Face Framing (Image) / 16-Frame Sampling (Video)',
       'EfficientNetB0 Spatial Feature Extraction',
       'Hybrid CNN–RNN / LSTM Sequence Modeling',
       'Parallel Fusion',
       'Neuro-Symbolic Reasoning',
-      'REAL / A.I. Classification & Result Presentation',
+      'AUTHENTIC / MANIPULATED Classification & Result Presentation',
     ];
     return GlassCard(
       child: Column(
@@ -307,10 +307,10 @@ class AboutScreen extends StatelessWidget {
           const SizedBox(height: 10),
           _body(
             'DeepGuard classifies supported media into internal model classes '
-            '(Real / Fake) and presents clear user-facing verdicts as REAL or '
-            'A.I. alongside Model Confidence. Model Confidence is the model\'s '
+            '(Real / Fake) and presents clear user-facing verdicts as AUTHENTIC or '
+            'MANIPULATED alongside Model Confidence. Model Confidence is the model\'s '
             'probability for that single file and is distinct from dataset '
-            'benchmark evaluation metrics (84.82% Image · 71.67% Video) '
+            'benchmark evaluation metrics (94% Image · 84% Video) '
             'documented in the research evaluation.',
             palette,
             pad: false,
@@ -318,7 +318,7 @@ class AboutScreen extends StatelessWidget {
           const SizedBox(height: 12),
           _note(
             Icons.movie_filter_outlined,
-            'Video detection samples 10 uniformly spaced frames across the clip rather than continuous live-stream video.',
+            'Video detection samples 16 uniformly spaced frames across the clip rather than continuous live-stream video.',
             palette,
           ),
           const SizedBox(height: 8),

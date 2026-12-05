@@ -281,11 +281,10 @@ class _HomeScreenState extends State<HomeScreen> {
                 width: 1.5,
               ),
             ),
-            child: const Center(
-              child: Icon(
-                Icons.shield_rounded,
-                color: Colors.white,
-                size: 24,
+            child: ClipOval(
+              child: Image.asset(
+                'assets/images/deepguard_logo.png',
+                fit: BoxFit.cover,
               ),
             ),
           ),

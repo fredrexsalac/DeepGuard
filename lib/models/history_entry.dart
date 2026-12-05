@@ -85,10 +85,10 @@ class HistoryEntry {
 
   double get confidencePercent => (confidence * 100).clamp(0.0, 100.0);
 
-  /// User-facing classification label: REAL or A.I.
+  /// User-facing classification label: AUTHENTIC or MANIPULATED.
   String get resultLabel {
     if (detectionResult == null) return 'Unknown';
-    return isFake ? 'A.I.' : 'REAL';
+    return isFake ? 'MANIPULATED' : 'AUTHENTIC';
   }
 
   Color get resultColor =>

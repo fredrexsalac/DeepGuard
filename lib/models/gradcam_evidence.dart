@@ -178,7 +178,7 @@ class GradCamEvidence {
     return GradCamEvidence(
       width: w,
       height: h,
-      targetLabel: json['targetLabel']?.toString() ?? 'A.I.',
+      targetLabel: json['targetLabel']?.toString() ?? 'MANIPULATED',
       layerName: json['layerName']?.toString() ?? 'efficientnetb0/top_activation',
       heatmap: map,
       analyzedCropPngBase64: json['analyzedCropPngBase64'] as String?,

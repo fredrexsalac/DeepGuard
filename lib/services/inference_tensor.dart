@@ -15,8 +15,13 @@ import 'package:image/image.dart' as img;
 ///
 /// Both models take NHWC float32, row-major, raw pixel values in [0.0, 255.0]:
 ///
-///   image  [1, 128, 128, 3]   49,152 floats   196,608 bytes
-///   video  [1, 10, 128, 128, 3]  491,520 floats  1,966,080 bytes
+///   image  [1, 224, 224, 3]   150,528 floats   602,112 bytes
+///   video  [1, 16, 224, 224, 3]  2,408,448 floats  9,633,792 bytes
+///
+/// (Verified by loading the shipped .tflite files read-only: image input
+/// `[1,224,224,3]` float32, video input `[1,16,224,224,3]` float32, both with a
+/// single `[1,1]` sigmoid output. Older comments and `model_metadata.txt` still
+/// say 128x128 / 10 frames; those are stale.)
 ///
 /// Element (0, y, x, c) sits at flat index `3 * (size * y + x) + c`, so pixel
 /// (0,0) contributes R,G,B at indices 0,1,2 and pixel (1,0) at 3,4,5.
@@ -29,8 +34,8 @@ class InferenceTensors {
   const InferenceTensors._();
 
   // ── Model dimensions ───────────────────────────────────────────────────────
-  static const int imgSize = 128;
-  static const int videoFrames = 10;
+  static const int imgSize = 224;
+  static const int videoFrames = 16;
 
   static const int imageElementCount = imgSize * imgSize * 3;
   static const int videoElementCount = videoFrames * imgSize * imgSize * 3;
@@ -41,7 +46,7 @@ class InferenceTensors {
 
   // ── Flat buffers (the path actually used at runtime) ───────────────────────
 
-  /// Builds the [1, 128, 128, 3] input as a flat float32 buffer.
+  /// Builds the [1, 224, 224, 3] input as a flat float32 buffer.
   ///
   /// [frame] must ALREADY be resized to [imgSize] x [imgSize]; see
   /// [resizeForImage].
@@ -60,7 +65,7 @@ class InferenceTensors {
     return out;
   }
 
-  /// Builds the [1, 10, 128, 128, 3] input as a flat float32 buffer.
+  /// Builds the [1, 16, 224, 224, 3] input as a flat float32 buffer.
   ///
   /// Resizes each frame internally, matching the historical behaviour of
   /// `_buildVideoTensor`. [frames] must already be padded/trimmed to exactly
@@ -87,15 +92,127 @@ class InferenceTensors {
     return out;
   }
 
-  /// The resize both branches apply: 128x128 with average interpolation,
-  /// which is the Dart equivalent of the `cv2.INTER_AREA` /
-  /// `tf.image.resize` used in training (notebook Cell 18 / Cell 20).
+  /// The resize the VIDEO branch applies: 224x224 with average interpolation,
+  /// the Dart equivalent of the `cv2.INTER_AREA` used for video frames in
+  /// training (notebook Cell 20). The IMAGE branch uses [imageFlatFromRoi]
+  /// instead, because its training resize was `tf.image.resize` (bilinear).
   static img.Image resizeForImage(img.Image source) => img.copyResize(
         source,
         width: imgSize,
         height: imgSize,
         interpolation: img.Interpolation.average,
       );
+
+  // ── Face-region input (image branch, multi-face pipeline) ──────────────────
+
+  /// Side length of the training images. Verified against the dataset archive:
+  /// every training image is a 256x256 square face crop, which the notebook
+  /// (Cell 18) then passed through `tf.image.resize(image, [224, 224])`.
+  static const int trainingSide = 256;
+
+  /// Guarantees an 8-bit, 3-channel RGB image with no palette.
+  ///
+  /// The image package reports channels beyond `numChannels` as 0, so a
+  /// grayscale decode would otherwise feed (L, 0, 0) — a red-only picture — to
+  /// the model. `tf.io.decode_image(channels=3)` replicates gray into R,G,B and
+  /// drops alpha, which is what `convert(numChannels: 3)` does here.
+  static img.Image ensureRgb8(img.Image source) {
+    final needsConvert = source.numChannels != 3 ||
+        source.hasPalette ||
+        source.format != img.Format.uint8;
+    if (!needsConvert) return source;
+    return source.convert(format: img.Format.uint8, numChannels: 3);
+  }
+
+  /// Builds the [1, 224, 224, 3] float32 input for ONE face region of interest,
+  /// reproducing the training resize as closely as a region of arbitrary size
+  /// allows:
+  ///
+  ///   training :  256x256 face crop  →  tf.image.resize bilinear  →  224x224
+  ///   here     :  ROI (square)       →  [area to 256 if larger]   →  the same
+  ///                                      bilinear (half-pixel, no antialias)
+  ///
+  /// The old image path used a single average-interpolation resize straight to
+  /// the model size, which differs from training in the final step. On sample
+  /// crops that changed P(A.I.) by 0.05 on average (see the audit notes), so it
+  /// is a real — if modest — train/inference mismatch. Values stay fractional
+  /// float32 exactly as `tf.image.resize` returns them (no rounding to uint8).
+  ///
+  /// Aspect ratio: the ROI is square by construction ([FaceCropService]); a
+  /// non-square input is centre-cropped to a square, never stretched.
+  static Float32List imageFlatFromRoi(img.Image roi) {
+    var src = ensureRgb8(roi);
+    if (src.width != src.height) {
+      final side = src.width < src.height ? src.width : src.height;
+      src = img.copyCrop(
+        src,
+        x: (src.width - side) ~/ 2,
+        y: (src.height - side) ~/ 2,
+        width: side,
+        height: side,
+      );
+    }
+    if (src.width > trainingSide) {
+      src = img.copyResize(
+        src,
+        width: trainingSide,
+        height: trainingSide,
+        interpolation: img.Interpolation.average,
+      );
+    }
+    return bilinearToModelInput(src);
+  }
+
+  /// `tf.image.resize(method='bilinear', antialias=False)` to [imgSize] square:
+  /// half-pixel centres, edge-clamped, fractional float32 output, RGB order.
+  static Float32List bilinearToModelInput(img.Image src) {
+    final sw = src.width;
+    final sh = src.height;
+    final out = Float32List(imageElementCount);
+    final xScale = sw / imgSize;
+    final yScale = sh / imgSize;
+
+    // Horizontal taps are identical for every row; compute them once.
+    final x0s = List<int>.filled(imgSize, 0);
+    final x1s = List<int>.filled(imgSize, 0);
+    final wxs = Float64List(imgSize);
+    for (var ox = 0; ox < imgSize; ox++) {
+      var fx = (ox + 0.5) * xScale - 0.5;
+      if (fx < 0) fx = 0;
+      var x0 = fx.floor();
+      if (x0 > sw - 1) x0 = sw - 1;
+      x0s[ox] = x0;
+      x1s[ox] = x0 + 1 > sw - 1 ? sw - 1 : x0 + 1;
+      wxs[ox] = fx - x0;
+    }
+
+    var idx = 0;
+    for (var oy = 0; oy < imgSize; oy++) {
+      var fy = (oy + 0.5) * yScale - 0.5;
+      if (fy < 0) fy = 0;
+      var y0 = fy.floor();
+      if (y0 > sh - 1) y0 = sh - 1;
+      final y1 = y0 + 1 > sh - 1 ? sh - 1 : y0 + 1;
+      final wy = fy - y0;
+      for (var ox = 0; ox < imgSize; ox++) {
+        final p00 = src.getPixel(x0s[ox], y0);
+        final p10 = src.getPixel(x1s[ox], y0);
+        final p01 = src.getPixel(x0s[ox], y1);
+        final p11 = src.getPixel(x1s[ox], y1);
+        final wx = wxs[ox];
+        out[idx++] = _lerp2(p00.r, p10.r, p01.r, p11.r, wx, wy);
+        out[idx++] = _lerp2(p00.g, p10.g, p01.g, p11.g, wx, wy);
+        out[idx++] = _lerp2(p00.b, p10.b, p01.b, p11.b, wx, wy);
+      }
+    }
+    return out;
+  }
+
+  static double _lerp2(num a, num b, num c, num d, double wx, double wy) {
+    final top = a + (b - a) * wx;
+    final bottom = c + (d - c) * wx;
+    return top + (bottom - top) * wy;
+  }
 
   // ── Reference nested builder ───────────────────────────────────────────────
 

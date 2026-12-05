@@ -1,10 +1,13 @@
 import 'app_log.dart' as dev;
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:image/image.dart' as img;
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../models/analysis_framing.dart';
+import 'stylized_face_detector.dart';
 
 /// FaceCropService
 ///
@@ -300,4 +303,363 @@ class FaceCropService {
           decoded, 'face detection unavailable ($e); whole frame analysed');
     }
   }
+
+  // ── Multi-face & Stylized detection ────────────────────────────────────────
+
+  /// Pure-Dart overlapping tile generator for multi-scale/tiled detection of
+  /// small, edge-positioned, or distant faces.
+  static List<BoxRect> computeOverlappingTiles(
+    int imageWidth,
+    int imageHeight, {
+    int grid = 2,
+    double overlap = 0.25,
+  }) {
+    if (imageWidth <= 0 || imageHeight <= 0 || grid <= 1) {
+      return [BoxRect(0, 0, math.max(0, imageWidth), math.max(0, imageHeight))];
+    }
+    final tileW = (imageWidth / (grid - (grid - 1) * overlap)).ceil();
+    final tileH = (imageHeight / (grid - (grid - 1) * overlap)).ceil();
+    final stepX =
+        grid > 1 ? ((imageWidth - tileW) / (grid - 1)).round() : 0;
+    final stepY =
+        grid > 1 ? ((imageHeight - tileH) / (grid - 1)).round() : 0;
+
+    final tiles = <BoxRect>[];
+    for (var r = 0; r < grid; r++) {
+      final int y = (r == grid - 1)
+          ? math.max(0, imageHeight - tileH)
+          : (r * stepY).clamp(0, math.max(0, imageHeight - tileH)).toInt();
+      final int h = math.min(tileH, imageHeight - y);
+      for (var c = 0; c < grid; c++) {
+        final int x = (c == grid - 1)
+            ? math.max(0, imageWidth - tileW)
+            : (c * stepX).clamp(0, math.max(0, imageWidth - tileW)).toInt();
+        final int w = math.min(tileW, imageWidth - x);
+        if (w > 0 && h > 0) {
+          tiles.add(BoxRect(x, y, w, h));
+        }
+      }
+    }
+    return tiles;
+  }
+
+  /// Non-maximum suppression across full-frame and tiled detections.
+  ///
+  /// Uses a moderate IoU threshold (0.45) and high containment threshold (0.78)
+  /// so duplicate detections of the *same* face are merged while adjacent,
+  /// overlapping, or kissing faces remain distinct detections.
+  static List<BoxRect> nonMaxSuppression(
+    List<BoxRect> boxes, {
+    double iouThreshold = 0.45,
+    double containmentThreshold = 0.78,
+  }) {
+    final valid = boxes.where((b) => b.isValid).toList();
+    if (valid.length <= 1) return valid;
+
+    // Prefer larger detections when merging duplicates across scales/tiles.
+    valid.sort((a, b) => (b.width * b.height).compareTo(a.width * a.height));
+    final kept = <BoxRect>[];
+
+    for (final candidate in valid) {
+      var suppressed = false;
+      for (final existing in kept) {
+        final ix0 = math.max(candidate.left, existing.left);
+        final iy0 = math.max(candidate.top, existing.top);
+        final ix1 = math.min(candidate.right, existing.right);
+        final iy1 = math.min(candidate.bottom, existing.bottom);
+        final iw = math.max(0, ix1 - ix0);
+        final ih = math.max(0, iy1 - iy0);
+        final inter = iw * ih;
+        if (inter == 0) continue;
+
+        final aArea = candidate.width * candidate.height;
+        final bArea = existing.width * existing.height;
+        final union = aArea + bArea - inter;
+        final iou = union > 0 ? inter / union : 0.0;
+        final minArea = math.min(aArea, bArea);
+        final containment = minArea > 0 ? inter / minArea : 0.0;
+
+        if (iou >= iouThreshold || containment >= containmentThreshold) {
+          suppressed = true;
+          break;
+        }
+      }
+      if (!suppressed) kept.add(candidate);
+    }
+    return kept;
+  }
+
+  /// Sorts boxes in natural reading order (top-to-bottom bands, left-to-right).
+  static List<BoxRect> sortReadingOrder(List<BoxRect> boxes) {
+    if (boxes.length <= 1) return List<BoxRect>.from(boxes);
+    final sorted = List<BoxRect>.from(boxes);
+    final heights = sorted.map((b) => b.height).toList()..sort();
+    final bandTol = math.max(12.0, heights[heights.length ~/ 2] * 0.5);
+    sorted.sort((a, b) {
+      final dy = (a.top - b.top).abs();
+      if (dy > bandTol) return a.top.compareTo(b.top);
+      return a.left.compareTo(b.left);
+    });
+    return sorted;
+  }
+
+  /// Combines human-face detections and stylized-face detections without
+  /// silently dropping either, keeping human vs. stylized cleanly separated.
+  static List<({BoxRect rect, FaceKind kind})> mergeHumanAndStylized({
+    required List<BoxRect> humanBoxes,
+    required List<BoxRect> stylizedBoxes,
+    required bool isIllustration,
+  }) {
+    final result = <({BoxRect rect, FaceKind kind})>[];
+    if (isIllustration && stylizedBoxes.isNotEmpty) {
+      for (final s in stylizedBoxes) {
+        result.add((rect: s, kind: FaceKind.stylized));
+      }
+      for (final h in humanBoxes) {
+        final overlaps = stylizedBoxes.any((s) => _boxIou(h, s) >= 0.25);
+        if (!overlaps) {
+          result.add((rect: h, kind: FaceKind.human));
+        }
+      }
+    } else {
+      for (final h in humanBoxes) {
+        result.add((rect: h, kind: FaceKind.human));
+      }
+      for (final s in stylizedBoxes) {
+        final overlaps = humanBoxes.any((h) => _boxIou(h, s) >= 0.25);
+        if (!overlaps) {
+          result.add((rect: s, kind: FaceKind.stylized));
+        }
+      }
+    }
+
+    // Sort combined list in reading order
+    final ordered = sortReadingOrder(result.map((e) => e.rect).toList());
+    final out = <({BoxRect rect, FaceKind kind})>[];
+    final used = List<bool>.filled(result.length, false);
+    for (final box in ordered) {
+      for (var i = 0; i < result.length; i++) {
+        if (!used[i] && result[i].rect == box) {
+          used[i] = true;
+          out.add(result[i]);
+          break;
+        }
+      }
+    }
+    return out;
+  }
+
+  static double _boxIou(BoxRect a, BoxRect b) {
+    final ix0 = math.max(a.left, b.left);
+    final iy0 = math.max(a.top, b.top);
+    final ix1 = math.min(a.right, b.right);
+    final iy1 = math.min(a.bottom, b.bottom);
+    final iw = math.max(0, ix1 - ix0);
+    final ih = math.max(0, iy1 - iy0);
+    final inter = iw * ih;
+    if (inter == 0) return 0.0;
+    final union = a.width * a.height + b.width * b.height - inter;
+    return union <= 0 ? 0.0 : inter / union;
+  }
+
+  /// Detects ALL human and stylized faces in [decoded] using multi-scale /
+  /// overlapping-tile human detection + separate stylized-face cascade.
+  Future<MultiFaceOutcome> detectAllFaces({
+    required String filePath,
+    required img.Image decoded,
+    bool runStylized = true,
+  }) async {
+    final w = decoded.width;
+    final h = decoded.height;
+    final rawHuman = <BoxRect>[];
+    var humanRan = false;
+    var detectorFailed = false;
+    String? failureNote;
+
+    if (Platform.isAndroid || Platform.isIOS) {
+      FaceDetector? detector;
+      try {
+        detector = FaceDetector(
+          options: FaceDetectorOptions(
+            performanceMode: FaceDetectorMode.accurate,
+            minFaceSize: 0.02,
+            enableTracking: false,
+          ),
+        );
+        humanRan = true;
+
+        // 1) Full-frame pass on the original image
+        final fullFaces = await detector.processImage(
+          InputImage.fromFilePath(filePath),
+        );
+        for (final f in fullFaces) {
+          final b = f.boundingBox;
+          final rect = BoxRect(
+            b.left.round().clamp(0, w - 1),
+            b.top.round().clamp(0, h - 1),
+            b.width.round().clamp(1, w),
+            b.height.round().clamp(1, h),
+          );
+          if (rect.isValid) rawHuman.add(rect);
+        }
+
+        // 2) Overlapping tile pass for small, edge, profile, or kissing faces
+        final maxDim = math.max(w, h);
+        if (maxDim >= 640 || (fullFaces.isEmpty && maxDim >= 320)) {
+          final grid = maxDim >= 1800 ? 3 : 2;
+          final tiles = computeOverlappingTiles(w, h, grid: grid, overlap: 0.25);
+          final dir = await getTemporaryDirectory();
+          for (var i = 0; i < tiles.length; i++) {
+            final t = tiles[i];
+            if (t.width < 48 || t.height < 48) continue;
+            File? tileFile;
+            try {
+              final tileImg = img.copyCrop(
+                decoded,
+                x: t.left,
+                y: t.top,
+                width: t.width,
+                height: t.height,
+              );
+              tileFile = File(
+                '${dir.path}/dg_tile_${DateTime.now().microsecondsSinceEpoch}_$i.jpg',
+              );
+              await tileFile.writeAsBytes(img.encodeJpg(tileImg, quality: 92));
+              final tileFaces = await detector.processImage(
+                InputImage.fromFilePath(tileFile.path),
+              );
+              for (final f in tileFaces) {
+                final b = f.boundingBox;
+                final gx = (t.left + b.left.round()).clamp(0, w - 1);
+                final gy = (t.top + b.top.round()).clamp(0, h - 1);
+                final gw = b.width.round().clamp(1, w - gx);
+                final gh = b.height.round().clamp(1, h - gy);
+                final rect = BoxRect(gx, gy, gw, gh);
+                if (rect.isValid) rawHuman.add(rect);
+              }
+            } catch (_) {
+              // Best-effort per tile
+            } finally {
+              try {
+                if (tileFile != null && await tileFile.exists()) {
+                  await tileFile.delete();
+                }
+              } catch (_) {}
+            }
+          }
+        }
+      } catch (e) {
+        detectorFailed = true;
+        failureNote = 'Face detector error: $e';
+        dev.log('[DeepGuard][MULTI-FACE] detector error: $e',
+            name: 'DeepGuard');
+      } finally {
+        try {
+          await detector?.close();
+        } catch (_) {}
+      }
+    }
+
+    final dedupedHuman = nonMaxSuppression(rawHuman);
+
+    // 3) Separate stylized/illustrated face pathway
+    var stylizedRan = false;
+    var stylizedBoxes = <BoxRect>[];
+    if (runStylized) {
+      try {
+        stylizedBoxes = await StylizedFaceDetector.detectFaces(decoded);
+        stylizedRan = true;
+      } catch (e) {
+        dev.log('[DeepGuard][STYLIZED] error: $e', name: 'DeepGuard');
+      }
+    }
+
+    final isIllustration = StylizedFaceDetector.isLikelyIllustration(decoded);
+    final merged = mergeHumanAndStylized(
+      humanBoxes: dedupedHuman,
+      stylizedBoxes: stylizedBoxes,
+      isIllustration: isIllustration,
+    );
+
+    final regions = <DetectedFaceRegion>[];
+    for (final item in merged) {
+      if (item.kind == FaceKind.human) {
+        final crop = cropForFace(
+          faceLeft: item.rect.left,
+          faceTop: item.rect.top,
+          faceWidth: item.rect.width,
+          faceHeight: item.rect.height,
+          imageWidth: w,
+          imageHeight: h,
+        );
+        final roiImg = crop == null
+            ? null
+            : img.copyCrop(
+                decoded,
+                x: crop.left,
+                y: crop.top,
+                width: crop.side,
+                height: crop.side,
+              );
+        regions.add(DetectedFaceRegion(
+          rect: item.rect,
+          roi: crop,
+          roiImage: roiImg,
+          kind: FaceKind.human,
+        ));
+      } else {
+        regions.add(DetectedFaceRegion(
+          rect: item.rect,
+          kind: FaceKind.stylized,
+        ));
+      }
+    }
+
+    return MultiFaceOutcome(
+      faces: regions,
+      frameWidth: w,
+      frameHeight: h,
+      humanDetectorRan: humanRan,
+      stylizedDetectorRan: stylizedRan,
+      detectorFailed: detectorFailed && !humanRan,
+      note: failureNote ??
+          '${dedupedHuman.length} human, ${stylizedBoxes.length} stylized detected',
+    );
+  }
+}
+
+/// One detected face region prior to per-face classification.
+class DetectedFaceRegion {
+  final BoxRect rect;
+  final SquareCrop? roi;
+  final img.Image? roiImage;
+  final FaceKind kind;
+
+  const DetectedFaceRegion({
+    required this.rect,
+    required this.kind,
+    this.roi,
+    this.roiImage,
+  });
+}
+
+/// Output of [FaceCropService.detectAllFaces].
+class MultiFaceOutcome {
+  final List<DetectedFaceRegion> faces;
+  final int frameWidth;
+  final int frameHeight;
+  final bool humanDetectorRan;
+  final bool stylizedDetectorRan;
+  final bool detectorFailed;
+  final String note;
+
+  const MultiFaceOutcome({
+    required this.faces,
+    required this.frameWidth,
+    required this.frameHeight,
+    required this.humanDetectorRan,
+    required this.stylizedDetectorRan,
+    this.detectorFailed = false,
+    this.note = '',
+  });
 }
