@@ -623,15 +623,15 @@ class AIService {
         '  source      : $sourceLabel\n'
         '  filePath    : $filePath\n'
         '  fileSizeB   : $fileSizeBytes\n'
-        '  framesRequired     : 10\n'
-        '  expectedInputShape : [1, 10, 128, 128, 3]  float32\n'
+        '  framesRequired     : ${InferenceTensors.videoFrames}\n'
+        '  expectedInputShape : [1, ${InferenceTensors.videoFrames}, ${InferenceTensors.imgSize}, ${InferenceTensors.imgSize}, 3]  float32\n'
         '  normalization      : raw [0,255]  (EfficientNetB0 rescales internally)\n'
-        '  frameThumbSize     : 512px (Dart resizes to 128×128 via INTER_AREA)',
+        '  frameThumbSize     : 512px (face-focused ROI resized to ${InferenceTensors.imgSize}×${InferenceTensors.imgSize})',
         name: 'DeepGuard',
       );
 
-      // Stages 1, 2, 3: Decoding video, Extracting frames (1..10), Filtering unsuitable frames
-      final frames = await _extractor.extractFrames(
+      // Stages 1, 2, 3: Decoding video, Extracting frames (1..16), Filtering unsuitable frames
+      final rawFrames = await _extractor.extractFrames(
         filePath,
         onDecodingStarted: () => _emit(onProgress, 1, videoStages),
         onFrameExtracted: (extracted, total) => _emit(
@@ -646,16 +646,15 @@ class AIService {
       );
 
       dev.log(
-        '[AIService][VIDEO] extracted: ${frames.length} frames  '
+        '[AIService][VIDEO] extracted: ${rawFrames.length} frames  '
         'source=$sourceLabel  '
-        'dims=${frames.isNotEmpty ? "${frames[0].width}×${frames[0].height}" : "N/A"}',
+        'dims=${rawFrames.isNotEmpty ? "${rawFrames[0].width}×${rawFrames[0].height}" : "N/A"}',
         name: 'DeepGuard',
       );
 
-      // Stage 4: Detecting human faces (observational check ONLY — video frames
-      // are deliberately NOT cropped so the [1, 10, 128, 128, 3] tensor keeps
-      // its validated whole-frame distribution).
-      final repFrame = frames.first;
+      // Stage 4: Detecting human faces across extracted frames, dropping
+      // non-face / social-media outro cards, and focusing frames on the face.
+      final repFrame = rawFrames.first;
       await _emit(
         onProgress,
         4,
@@ -663,18 +662,26 @@ class AIService {
         frameWidth: repFrame.width,
         frameHeight: repFrame.height,
       );
-      final probe = await _probeVideoFaceAcrossFrames(frames);
+      final probe = await _detectFacesAcrossVideoFrames(rawFrames);
       if ((Platform.isAndroid || Platform.isIOS) &&
           probe.ranDetector &&
-          probe.faceRect == null) {
+          probe.firstFace == null) {
         return _errorResult(
           id,
           filePath,
           MediaType.video,
           'No human face or subject was detected in this video. DeepGuard requires a face-centric video clip to evaluate authenticity.',
+          failureCategory: FailureCategory.noSupportedFace,
         );
       }
-      final detectedVideoFace = probe.faceRect;
+      final detectedVideoFace = probe.firstFace;
+      final prepared = prepareFaceFocusedVideoSequence(
+        rawFrames,
+        probe.faceRects,
+        targetFrames: InferenceTensors.videoFrames,
+      );
+      final frames = prepared.frames;
+      final fullScreenProbeFrame = prepared.firstContentRawFrame ?? repFrame;
 
       // Stages 5, 6, 7: Spatial features, Temporal features, Evaluating authenticity
       final tfliteResult = await _tflite.analyzeVideo(
@@ -731,18 +738,18 @@ class AIService {
       final provenance = await MediaProvenanceService().analyzeFile(filePath);
       final isLiveCamera = source == MediaSource.camera;
       final isCameraCapturingAnotherScreen = isLiveCamera &&
-          frames.isNotEmpty &&
           LivestreamScreenshotDetector.hasPhotographedDeviceScreen(
-            frames.first,
+            fullScreenProbeFrame,
+            faceRect: detectedVideoFace,
           );
       final promotedByProvenance = !isLiveCamera &&
           !tfliteResult.isFake &&
           provenance.isAiGenerated;
       final hasLivestreamOrScreenUi = tfliteResult.isFake &&
           !provenance.isAiGenerated &&
-          frames.isNotEmpty &&
           LivestreamScreenshotDetector.hasScreenCaptureOrUiOverlay(
-            frames.first,
+            fullScreenProbeFrame,
+            faceRect: detectedVideoFace,
           );
       final demotedLivestreamOrFilter = tfliteResult.isFake &&
           !isCameraCapturingAnotherScreen &&
@@ -758,7 +765,8 @@ class AIService {
       final hasC2pa =
           provenance.forensicEvidence.any((e) => e.contains('C2PA'));
 
-      // Build real Grad-CAM evidence for top 3 most influential frames
+      // Build real Grad-CAM evidence for top 3 most influential FACE frames
+      // (excluding any outro/blank or non-face frames and avoiding duplicates).
       GradCamEvidence? gradCam;
       final vMaps = tfliteResult.videoHeatmaps;
       final vScores = tfliteResult.videoFrameScores;
@@ -766,19 +774,15 @@ class AIService {
           vMaps.length == InferenceTensors.videoFrames &&
           vScores != null &&
           vScores.length == InferenceTensors.videoFrames) {
-        // Ensure padded sequence matches the tensor fed to the model
-        final padded = List<img.Image>.from(frames);
-        while (padded.length < InferenceTensors.videoFrames) {
-          padded.add(padded.last);
-        }
-        final sequence = padded.sublist(0, InferenceTensors.videoFrames);
+        final sequence = frames;
+        final topIndices = selectTopKeyVideoFrameIndices(
+          scores: vScores,
+          hasFace: prepared.hasFace,
+          isOutro: prepared.isOutro,
+          sourceKeys: prepared.sourceKeys,
+          topK: 3,
+        );
 
-        final rankedIndices = List<int>.generate(
-          InferenceTensors.videoFrames,
-          (i) => i,
-        )..sort((a, b) => vScores[b].compareTo(vScores[a]));
-
-        final topIndices = rankedIndices.take(3).toList(growable: false);
         final topFrames = topIndices.map((idx) {
           final thumb = InferenceTensors.resizeForImage(sequence[idx]);
           return VideoFrameGradCam(
@@ -831,87 +835,304 @@ class AIService {
     }
   }
 
-  /// Probes up to 3 evenly spaced frames in [frames] so Stage 5
-  /// ("Detecting human faces") runs real face detection on Android without
-  /// modifying the uncropped video frame sequence.
-  Future<({bool ranDetector, BoxRect? faceRect})> _probeVideoFaceAcrossFrames(
-    List<img.Image> frames,
-  ) async {
+  /// Runs a single reused ML Kit [FaceDetector] across extracted video [frames]
+  /// so we know which frames actually contain a human face (versus TikTok/CapCut
+  /// graphic outros or cutaways) and can crop each kept frame onto the face.
+  Future<({bool ranDetector, BoxRect? firstFace, List<BoxRect?> faceRects})>
+      _detectFacesAcrossVideoFrames(List<img.Image> frames) async {
     if ((!Platform.isAndroid && !Platform.isIOS) || frames.isEmpty) {
-      return (ranDetector: false, faceRect: null);
+      return (
+        ranDetector: false,
+        firstFace: null,
+        faceRects: List<BoxRect?>.filled(frames.length, null),
+      );
     }
-    final indices = <int>{
-      0,
-      frames.length ~/ 2,
-      frames.length - 1,
-    }.toList()
-      ..sort();
-    var anyDetectorRan = false;
-    for (final idx in indices) {
-      final result = await _probeVideoFaceRect(frames[idx]);
-      if (result.ranDetector) anyDetectorRan = true;
-      if (result.faceRect != null) {
-        return (ranDetector: true, faceRect: result.faceRect);
-      }
-    }
-    return (ranDetector: anyDetectorRan, faceRect: null);
-  }
 
-  Future<({bool ranDetector, BoxRect? faceRect})> _probeVideoFaceRect(
-    img.Image frame,
-  ) async {
-    if (!Platform.isAndroid && !Platform.isIOS) {
-      return (ranDetector: false, faceRect: null);
-    }
-    File? tmpFile;
     FaceDetector? detector;
+    final rects = List<BoxRect?>.filled(frames.length, null);
+    BoxRect? firstFace;
+    var ran = false;
+
     try {
       final dir = await getTemporaryDirectory();
-      tmpFile = File(
-        '${dir.path}/dg_vface_${DateTime.now().microsecondsSinceEpoch}.jpg',
-      );
-      await tmpFile.writeAsBytes(img.encodeJpg(frame, quality: 90));
       detector = FaceDetector(
         options: FaceDetectorOptions(
-          performanceMode: FaceDetectorMode.fast,
-          minFaceSize: 0.05,
+          performanceMode: FaceDetectorMode.accurate,
+          minFaceSize: 0.03,
+          enableTracking: false,
         ),
       );
-      final faces = await detector.processImage(
-        InputImage.fromFilePath(tmpFile.path),
-      );
-      if (faces.isEmpty) return (ranDetector: true, faceRect: null);
-      Face best = faces.first;
-      double bestArea = best.boundingBox.width * best.boundingBox.height;
-      for (final f in faces.skip(1)) {
-        final area = f.boundingBox.width * f.boundingBox.height;
-        if (area > bestArea) {
-          best = f;
-          bestArea = area;
+      ran = true;
+
+      for (var i = 0; i < frames.length; i++) {
+        final frame = frames[i];
+        if (VideoFrameExtractorService.isOutroOrBlankFrame(frame)) {
+          continue;
+        }
+        File? tmpFile;
+        try {
+          tmpFile = File(
+            '${dir.path}/dg_vface_${DateTime.now().microsecondsSinceEpoch}_$i.jpg',
+          );
+          await tmpFile.writeAsBytes(img.encodeJpg(frame, quality: 90));
+          final faces = await detector.processImage(
+            InputImage.fromFilePath(tmpFile.path),
+          );
+          if (faces.isNotEmpty) {
+            Face best = faces.first;
+            var bestArea = best.boundingBox.width * best.boundingBox.height;
+            for (final f in faces.skip(1)) {
+              final area = f.boundingBox.width * f.boundingBox.height;
+              if (area > bestArea) {
+                best = f;
+                bestArea = area;
+              }
+            }
+            final b = best.boundingBox;
+            final box = BoxRect(
+              b.left.round().clamp(0, frame.width - 1),
+              b.top.round().clamp(0, frame.height - 1),
+              b.width.round().clamp(1, frame.width),
+              b.height.round().clamp(1, frame.height),
+            );
+            if (box.isValid) {
+              rects[i] = box;
+              firstFace ??= box;
+            }
+          }
+        } catch (_) {
+          // Best-effort per frame
+        } finally {
+          try {
+            if (tmpFile != null && await tmpFile.exists()) {
+              await tmpFile.delete();
+            }
+          } catch (_) {}
         }
       }
-      final b = best.boundingBox;
-      return (
-        ranDetector: true,
-        faceRect: BoxRect(
-          b.left.toInt(),
-          b.top.toInt(),
-          b.width.toInt(),
-          b.height.toInt(),
-        ),
-      );
     } catch (_) {
-      return (ranDetector: false, faceRect: null);
+      return (
+        ranDetector: false,
+        firstFace: null,
+        faceRects: List<BoxRect?>.filled(frames.length, null),
+      );
     } finally {
       try {
         await detector?.close();
       } catch (_) {}
-      try {
-        if (tmpFile != null && await tmpFile.exists()) {
-          await tmpFile.delete();
-        }
-      } catch (_) {}
     }
+
+    return (ranDetector: ran, firstFace: firstFace, faceRects: rects);
+  }
+
+  /// Drops non-face / social-media outro frames, crops kept frames around their
+  /// detected face (`1.75x` square ROI) so both inference and Key Video Frames
+  /// focus directly on the subject's face, and resamples cleanly to
+  /// [targetFrames].
+  static PreparedVideoSequence prepareFaceFocusedVideoSequence(
+    List<img.Image> rawFrames,
+    List<BoxRect?> faceRects, {
+    int targetFrames = 16,
+  }) {
+    if (rawFrames.isEmpty) {
+      return const PreparedVideoSequence(
+        frames: [],
+        hasFace: [],
+        isOutro: [],
+        sourceKeys: [],
+        firstContentRawFrame: null,
+      );
+    }
+
+    final outroFlags = List<bool>.generate(
+      rawFrames.length,
+      (i) => VideoFrameExtractorService.isOutroOrBlankFrame(rawFrames[i]),
+      growable: false,
+    );
+
+    img.Image? firstContentRaw;
+    for (var i = 0; i < rawFrames.length; i++) {
+      if (!outroFlags[i]) {
+        firstContentRaw = rawFrames[i];
+        break;
+      }
+    }
+
+    // Collect frames with a confirmed face that are NOT outro/blank end-cards.
+    final faceEntries = <({img.Image cropped, int sourceIdx})>[];
+    for (var i = 0; i < rawFrames.length; i++) {
+      final face = i < faceRects.length ? faceRects[i] : null;
+      if (outroFlags[i] || face == null || !face.isValid) continue;
+
+      final frame = rawFrames[i];
+      final crop = FaceCropService.cropForFace(
+        faceLeft: face.left,
+        faceTop: face.top,
+        faceWidth: face.width,
+        faceHeight: face.height,
+        imageWidth: frame.width,
+        imageHeight: frame.height,
+        margin: 1.75,
+      );
+      final focused =
+          (crop != null && !crop.isIdentity(frame.width, frame.height))
+              ? img.copyCrop(
+                  frame,
+                  x: crop.left,
+                  y: crop.top,
+                  width: crop.side,
+                  height: crop.side,
+                )
+              : frame;
+      faceEntries.add((cropped: focused, sourceIdx: i));
+    }
+
+    if (faceEntries.isNotEmpty) {
+      final outFrames = <img.Image>[];
+      final outHasFace = <bool>[];
+      final outIsOutro = <bool>[];
+      final outKeys = <int>[];
+
+      for (var slot = 0; slot < targetFrames; slot++) {
+        final pos = faceEntries.length == 1
+            ? 0
+            : ((slot * (faceEntries.length - 1)) / (targetFrames - 1))
+                .round()
+                .clamp(0, faceEntries.length - 1);
+        final entry = faceEntries[pos];
+        outFrames.add(entry.cropped);
+        outHasFace.add(true);
+        outIsOutro.add(false);
+        outKeys.add(entry.sourceIdx);
+      }
+
+      return PreparedVideoSequence(
+        frames: outFrames,
+        hasFace: outHasFace,
+        isOutro: outIsOutro,
+        sourceKeys: outKeys,
+        firstContentRawFrame: firstContentRaw ?? rawFrames.first,
+      );
+    }
+
+    // Fallback when face detector did not run (e.g. desktop test environment):
+    // still drop outro/blank end-cards whenever real content frames exist.
+    final contentEntries = <({img.Image frame, int sourceIdx, bool outro})>[];
+    for (var i = 0; i < rawFrames.length; i++) {
+      if (!outroFlags[i]) {
+        contentEntries.add((frame: rawFrames[i], sourceIdx: i, outro: false));
+      }
+    }
+    final pool = contentEntries.isNotEmpty
+        ? contentEntries
+        : List.generate(
+            rawFrames.length,
+            (i) => (frame: rawFrames[i], sourceIdx: i, outro: outroFlags[i]),
+          );
+
+    final outFrames = <img.Image>[];
+    final outHasFace = <bool>[];
+    final outIsOutro = <bool>[];
+    final outKeys = <int>[];
+    for (var slot = 0; slot < targetFrames; slot++) {
+      final pos = pool.length == 1
+          ? 0
+          : ((slot * (pool.length - 1)) / (targetFrames - 1))
+              .round()
+              .clamp(0, pool.length - 1);
+      final entry = pool[pos];
+      outFrames.add(entry.frame);
+      outHasFace.add(false);
+      outIsOutro.add(entry.outro);
+      outKeys.add(entry.sourceIdx);
+    }
+
+    return PreparedVideoSequence(
+      frames: outFrames,
+      hasFace: outHasFace,
+      isOutro: outIsOutro,
+      sourceKeys: outKeys,
+      firstContentRawFrame: firstContentRaw ?? rawFrames.first,
+    );
+  }
+
+  /// Selects the top [topK] most influential video frame indices for Grad-CAM
+  /// display while:
+  ///   1. Rejecting outro/blank frames whenever non-outro frames exist.
+  ///   2. Restricting strictly to confirmed face frames whenever faces exist.
+  ///   3. Avoiding duplicate resampled copies so all 3 tiles show distinct
+  ///      moments of the subject's face.
+  static List<int> selectTopKeyVideoFrameIndices({
+    required List<double> scores,
+    required List<bool> hasFace,
+    required List<bool> isOutro,
+    List<int>? sourceKeys,
+    int topK = 3,
+  }) {
+    final n = scores.length;
+    if (n == 0 || topK <= 0) return const [];
+
+    final anyValidFace = List.generate(n, (i) => i).any(
+      (i) =>
+          (i < hasFace.length && hasFace[i]) &&
+          !(i < isOutro.length && isOutro[i]),
+    );
+    final anyNonOutro = List.generate(n, (i) => i).any(
+      (i) => !(i < isOutro.length && isOutro[i]),
+    );
+
+    final eligible = <int>[];
+    for (var i = 0; i < n; i++) {
+      final faceOk = i < hasFace.length && hasFace[i];
+      final outro = i < isOutro.length && isOutro[i];
+      if (anyValidFace) {
+        if (faceOk && !outro) eligible.add(i);
+      } else if (anyNonOutro) {
+        if (!outro) eligible.add(i);
+      } else {
+        eligible.add(i);
+      }
+    }
+
+    eligible.sort((a, b) => scores[b].compareTo(scores[a]));
+
+    final chosen = <int>[];
+    final usedSourceKeys = <int>{};
+
+    // Pass 1: distinct source frames with temporal spread (>= 2 slots apart).
+    for (final idx in eligible) {
+      if (chosen.length >= topK) break;
+      final key = (sourceKeys != null && idx < sourceKeys.length)
+          ? sourceKeys[idx]
+          : idx;
+      if (usedSourceKeys.contains(key)) continue;
+      if (chosen.any((c) => (c - idx).abs() < 2)) continue;
+      chosen.add(idx);
+      usedSourceKeys.add(key);
+    }
+
+    // Pass 2: distinct source frames even if adjacent in time.
+    for (final idx in eligible) {
+      if (chosen.length >= topK) break;
+      if (chosen.contains(idx)) continue;
+      final key = (sourceKeys != null && idx < sourceKeys.length)
+          ? sourceKeys[idx]
+          : idx;
+      if (usedSourceKeys.contains(key)) continue;
+      chosen.add(idx);
+      usedSourceKeys.add(key);
+    }
+
+    // Pass 3: fill up to topK from remaining eligible slots if clip had < topK
+    // unique source frames.
+    for (final idx in eligible) {
+      if (chosen.length >= topK) break;
+      if (!chosen.contains(idx)) {
+        chosen.add(idx);
+      }
+    }
+
+    return chosen;
   }
 
   PredictionResult _toPredictionResult(
@@ -962,4 +1183,22 @@ class AIService {
       sceneVerdict: sceneVerdict,
     );
   }
+}
+
+/// Prepared 16-frame video sequence with outro cards stripped and face-focused
+/// square ROIs extracted per frame.
+class PreparedVideoSequence {
+  final List<img.Image> frames;
+  final List<bool> hasFace;
+  final List<bool> isOutro;
+  final List<int> sourceKeys;
+  final img.Image? firstContentRawFrame;
+
+  const PreparedVideoSequence({
+    required this.frames,
+    required this.hasFace,
+    required this.isOutro,
+    required this.sourceKeys,
+    this.firstContentRawFrame,
+  });
 }

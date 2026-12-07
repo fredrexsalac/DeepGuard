@@ -7,11 +7,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:deepfake_flutter_app/models/analysis_framing.dart';
 import 'package:deepfake_flutter_app/models/gradcam_evidence.dart';
 import 'package:deepfake_flutter_app/models/history_entry.dart';
 import 'package:deepfake_flutter_app/models/prediction_result.dart';
 import 'package:deepfake_flutter_app/screens/about_screen.dart';
 import 'package:deepfake_flutter_app/screens/result_screen.dart';
+import 'package:deepfake_flutter_app/services/ai_service.dart';
+import 'package:deepfake_flutter_app/services/video_frame_extractor_service.dart';
 import 'package:deepfake_flutter_app/theme/app_theme.dart';
 import 'package:deepfake_flutter_app/widgets/upload_confirmation_sheet.dart';
 
@@ -340,5 +343,111 @@ void main() {
     expect(find.text('View Grad-CAM Evidence'), findsNothing);
     expect(find.text('Origin & Digital Provenance'), findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  group('Video Key Frames: TikTok outro filtering & face-focused framing', () {
+    img.Image buildTikTokOutroFrame() {
+      // Pitch-black 240x426 frame with centered neon cyan/magenta/white logo
+      final frame = img.Image(width: 240, height: 426);
+      for (var y = 0; y < 426; y++) {
+        for (var x = 0; x < 240; x++) {
+          frame.setPixelRgb(x, y, 6, 6, 8);
+        }
+      }
+      for (var y = 170; y < 250; y++) {
+        for (var x = 85; x < 155; x++) {
+          frame.setPixelRgb(x, y, 37, 244, 238);
+        }
+      }
+      return frame;
+    }
+
+    img.Image buildRealSubjectFrame({int seed = 0}) {
+      final frame = img.Image(width: 240, height: 426);
+      for (var y = 0; y < 426; y++) {
+        for (var x = 0; x < 240; x++) {
+          final r = 110 + ((x * 5 + y * 3 + seed) % 80);
+          final g = 95 + ((x * 3 + y * 7 + seed) % 75);
+          final b = 85 + ((x * 7 + y * 5 + seed) % 70);
+          frame.setPixelRgb(x, y, r, g, b);
+        }
+      }
+      return frame;
+    }
+
+    test('computeSampleTimestamps trims trailing 2-3s TikTok outro window', () {
+      final ts = VideoFrameExtractorService.computeSampleTimestamps(15000, 16);
+      expect(ts.length, 16);
+      expect(ts.first, greaterThan(0));
+      expect(ts.last, lessThanOrEqualTo(13000));
+    });
+
+    test('isOutroOrBlankFrame flags TikTok black logo/avatar outro but keeps person frame', () {
+      expect(
+        VideoFrameExtractorService.isOutroOrBlankFrame(buildTikTokOutroFrame()),
+        isTrue,
+      );
+      expect(
+        VideoFrameExtractorService.isOutroOrBlankFrame(buildRealSubjectFrame()),
+        isFalse,
+      );
+    });
+
+    test('prepareFaceFocusedVideoSequence drops outro cards and crops onto detected faces', () {
+      final raw = <img.Image>[
+        for (var i = 0; i < 6; i++) buildRealSubjectFrame(seed: i * 11),
+        buildTikTokOutroFrame(),
+        buildTikTokOutroFrame(),
+      ];
+      final rects = <BoxRect?>[
+        for (var i = 0; i < 6; i++) const BoxRect(70, 90, 80, 90),
+        null,
+        // Even if a tiny avatar circle on an outro had a spurious box, outro flag drops it
+        const BoxRect(95, 180, 50, 50),
+      ];
+
+      final prepared = AIService.prepareFaceFocusedVideoSequence(
+        raw,
+        rects,
+        targetFrames: 16,
+      );
+      expect(prepared.frames.length, 16);
+      expect(prepared.isOutro.every((o) => !o), isTrue);
+      expect(prepared.hasFace.every((h) => h), isTrue);
+      // Every prepared frame is a square face-centered crop (80 * 1.75 = 140x140),
+      // NOT the uncropped 240x426 portrait frame.
+      for (final f in prepared.frames) {
+        expect(f.width, f.height);
+        expect(f.width, lessThan(240));
+      }
+      // None of the resampled slots came from outro indices 6 or 7.
+      expect(prepared.sourceKeys.any((k) => k >= 6), isFalse);
+    });
+
+    test('selectTopKeyVideoFrameIndices ignores high-scoring outro frames and picks 3 distinct face frames', () {
+      // Suppose slots 13, 14, 15 were non-face/outro frames with huge 0.99 scores
+      final scores = <double>[
+        0.35, 0.40, 0.72, 0.41, 0.65, 0.38, 0.81, 0.44,
+        0.52, 0.49, 0.58, 0.36, 0.30, 0.99, 0.98, 0.97,
+      ];
+      final hasFace = <bool>[
+        for (var i = 0; i < 13; i++) true,
+        false, false, false,
+      ];
+      final isOutro = <bool>[
+        for (var i = 0; i < 13; i++) false,
+        true, true, true,
+      ];
+      final sourceKeys = List<int>.generate(16, (i) => i);
+
+      final top = AIService.selectTopKeyVideoFrameIndices(
+        scores: scores,
+        hasFace: hasFace,
+        isOutro: isOutro,
+        sourceKeys: sourceKeys,
+        topK: 3,
+      );
+      expect(top, [6, 2, 4]);
+    });
   });
 }

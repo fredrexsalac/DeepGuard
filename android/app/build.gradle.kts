@@ -51,6 +51,9 @@ android {
                 keyPassword = keystoreProperties["keyPassword"] as String
                 storePassword = keystoreProperties["storePassword"] as String
                 storeFile = keystoreProperties["storeFile"]?.let { rootProject.file(it as String) }
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }
@@ -62,6 +65,11 @@ android {
             } else {
                 signingConfigs.getByName("debug")
             }
+            // Keep class names un-obfuscated so TFLite/ML Kit JNI symbols stay
+            // intact and mobile AV heuristic engines do not flag R8 single-char
+            // obfuscation as packed/suspicious code.
+            isMinifyEnabled = false
+            isShrinkResources = false
         }
     }
 
