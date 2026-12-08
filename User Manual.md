@@ -58,10 +58,8 @@ You can tap the **Close (`×`)** button at any time to safely cancel an in-progr
 
 | Verdict / Badge | Meaning |
 |---|---|
-| **AUTHENTIC** (`All REAL`) | No AI manipulation patterns were detected across the evaluated human face(s). |
-| **MANIPULATED** (`All A.I.`) | Patterns consistent with AI generation or facial manipulation were detected. |
-| **MIXED** | Multiple human faces were detected in the same image and received **different** classifications (e.g., *Face 1 — REAL*, *Face 2 — A.I.*). |
-| **INCONCLUSIVE** | The model score fell inside the undecided borderline band (`40%–60%`), so DeepGuard avoids forcing an unreliable REAL or A.I. label. Try a clearer, higher-resolution sample. |
+| **AUTHENTIC** (`Real`) | No AI manipulation patterns were detected across the evaluated human face(s) (`P(A.I.) < 0.50`). |
+| **MANIPULATED** (`Fake`) | Patterns consistent with AI generation or facial manipulation were detected (`P(A.I.) >= 0.50`). In multi-face photos, if **any** detected face is classified as `A.I.`, the overall image verdict is **MANIPULATED** (with each individual face listed below). |
 | **UNSUPPORTED** (*Unsupported illustration*) | Anime, manga, manhwa, or cartoon facial artwork was detected. Because the neural classifier is trained and validated on photographic human faces, DeepGuard does not claim whether hand-drawn or stylized art is REAL or A.I. |
 | **NO FACE DETECTED** | The image or video is valid, but no supported facial region was visible. |
 
@@ -71,7 +69,7 @@ You can tap the **Close (`×`)** button at any time to safely cancel an in-progr
 - Model Confidence is **not** overall dataset test accuracy.
 
 ### 4.3 Multi-Face Breakdown & Framing Overlay (Images)
-- **Analyzed Media Preview:** Draws color-coded bounding boxes directly on your image (`F1 · REAL` in green, `F2 · A.I.` in red, `F3 · INCONCLUSIVE` in amber, `F4 · ILLUSTRATION` in purple).
+- **Analyzed Media Preview:** Draws color-coded bounding boxes directly on your image (`F1 · REAL` in green, `F2 · A.I.` in red, `F3 · ILLUSTRATION` in purple).
 - **Detected Faces Card:** Lists the total face count alongside each face's individual verdict and confidence percentage (up to 12 classified faces per image).
 - *Note:* Framing boxes show **which facial regions were analyzed**—they do not pinpoint specific manipulated pixels.
 

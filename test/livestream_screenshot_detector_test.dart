@@ -125,6 +125,101 @@ void main() {
         isFalse,
       );
     });
+
+    test('detects laptop screen with single bottom taskbar/bezel strip', () {
+      final image = img.Image(width: 240, height: 240);
+      for (var y = 0; y < 240; y++) {
+        for (var x = 0; x < 240; x++) {
+          if (y >= 216) {
+            // Full-width dark Windows/macOS taskbar or bottom laptop bezel
+            image.setPixelRgb(x, y, 22, 24, 28);
+          } else {
+            // Bright browser content filling top, left, and right edges
+            image.setPixelRgb(x, y, 185, 182, 178);
+          }
+        }
+      }
+
+      expect(
+        LivestreamScreenshotDetector.hasPhotographedDeviceScreen(
+          image,
+          faceRect: const BoxRect(70, 50, 100, 120),
+        ),
+        isTrue,
+      );
+    });
+
+    test('detects close-up laptop browser UI with straight horizontal toolbar dividers', () {
+      final image = img.Image(width: 240, height: 240);
+      for (var y = 0; y < 240; y++) {
+        for (var x = 0; x < 240; x++) {
+          if (y < 28) {
+            // Medium-gray browser tab bar (not dark enough to be a black bezel)
+            image.setPixelRgb(x, y, 130, 134, 140);
+          } else if (y < 52) {
+            // Bright address bar
+            image.setPixelRgb(x, y, 225, 226, 230);
+          } else {
+            // Web page body
+            image.setPixelRgb(x, y, 180, 178, 175);
+          }
+        }
+      }
+
+      expect(
+        LivestreamScreenshotDetector.hasPhotographedDeviceScreen(
+          image,
+          faceRect: const BoxRect(70, 70, 100, 120),
+        ),
+        isTrue,
+      );
+    });
+
+    test('detects zoomed-in close-up LCD pixel-grid moire with zero bezels or toolbars', () {
+      final image = img.Image(width: 240, height: 240);
+      for (var y = 0; y < 240; y++) {
+        for (var x = 0; x < 240; x++) {
+          // Alternating RGB subpixel/moire interference around macro-smooth ~150 mean
+          final sign = ((x + y) % 2 == 0) ? 1 : -1;
+          final r = (150 + sign * 12).clamp(0, 255);
+          final g = (150 + sign * 8).clamp(0, 255);
+          final b = (150 - sign * 10).clamp(0, 255);
+          image.setPixelRgb(x, y, r, g, b);
+        }
+      }
+
+      expect(
+        LivestreamScreenshotDetector.hasPhotographedDeviceScreen(
+          image,
+          faceRect: const BoxRect(60, 50, 120, 140),
+        ),
+        isTrue,
+      );
+    });
+
+    test('does not flag natural selfie with dark shirt centered only in middle-bottom', () {
+      final image = img.Image(width: 240, height: 240);
+      for (var y = 0; y < 240; y++) {
+        for (var x = 0; x < 240; x++) {
+          if (y >= 205 && x >= 60 && x < 180) {
+            // Person's dark shirt in center-bottom, room wall still visible at corners
+            image.setPixelRgb(x, y, 28, 32, 40);
+          } else {
+            // Soft lit room wall with gentle natural gradient
+            final v = 148 + ((x ~/ 8 + y ~/ 8) % 10);
+            image.setPixelRgb(x, y, v, v - 4, v - 8);
+          }
+        }
+      }
+
+      expect(
+        LivestreamScreenshotDetector.hasPhotographedDeviceScreen(
+          image,
+          faceRect: const BoxRect(70, 50, 100, 120),
+        ),
+        isFalse,
+      );
+    });
   });
 
   group('MediaProvenanceService in-file livestream/screenshot markers', () {

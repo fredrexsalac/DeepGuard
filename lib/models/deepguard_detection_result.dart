@@ -5,22 +5,10 @@ import 'analysis_framing.dart' show FaceVerdict;
 
 /// Configurable decision policy applied on top of the raw sigmoid output.
 ///
-/// The trained weights are never touched: this only decides what to DO with a
-/// probability. A score inside the undecided band returns
-/// [FaceVerdict.inconclusive] instead of forcing a REAL/A.I. label.
-///
-///   P(A.I.) <  [realBelow]        → REAL
-///   P(A.I.) >= [aiAtOrAbove]      → A.I.
-///   otherwise                     → INCONCLUSIVE
-///
-/// ⚠ HONESTY NOTE — the [defaults] band (0.40 / 0.60) is a PROVISIONAL policy
-/// choice, NOT a calibrated value. No held-out validation set was available
-/// when it was chosen, and thresholds must never be tuned on the final test
-/// set. To calibrate, score a validation split that is disjoint from both the
-/// training and the test data, pick the band that meets a target error rate
-/// there, and only then pass it in. Widening the band trades coverage for
-/// fewer forced errors; it does NOT improve the model's underlying accuracy
-/// (84.82% image test accuracy is unchanged and is the only validated figure).
+/// Defaults to the strict binary `0.50` sigmoid threshold defined by the
+/// thesis evaluation & confusion matrix (`P(A.I.) >= 0.50` → `A.I.`,
+/// `P(A.I.) < 0.50` → `REAL`), so every evaluated human face receives a
+/// decisive binary classification without confusing `INCONCLUSIVE` states.
 class DecisionThresholds {
   /// Scores strictly below this are REAL.
   final double realBelow;
@@ -28,16 +16,16 @@ class DecisionThresholds {
   /// Scores at or above this are A.I.
   final double aiAtOrAbove;
 
-  const DecisionThresholds({this.realBelow = 0.40, this.aiAtOrAbove = 0.60})
+  const DecisionThresholds({this.realBelow = 0.50, this.aiAtOrAbove = 0.50})
       : assert(realBelow >= 0 && realBelow <= aiAtOrAbove && aiAtOrAbove <= 1,
             'need 0 <= realBelow <= aiAtOrAbove <= 1');
 
-  /// Provisional, uncalibrated undecided band — see the class note.
+  /// Thesis-aligned strict binary 0.50 threshold.
   static const DecisionThresholds defaults = DecisionThresholds();
 
-  /// The original single 0.5 cut-off with no undecided band.
+  /// Alias for the strict single 0.50 cut-off.
   static const DecisionThresholds binary =
-      DecisionThresholds(realBelow: 0.5, aiAtOrAbove: 0.5);
+      DecisionThresholds(realBelow: 0.50, aiAtOrAbove: 0.50);
 
   /// Maps a model P(A.I.) to a per-face verdict.
   FaceVerdict verdictFor(double fakeProbability) {

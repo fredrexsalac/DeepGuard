@@ -291,8 +291,8 @@ class FramingEvidenceLegend extends StatelessWidget {
               ? [
                   _key(const Color(0xFF22C55E), 'REAL', palette),
                   _key(const Color(0xFFEF4444), 'A.I.', palette),
-                  _key(const Color(0xFFF59E0B), 'Inconclusive', palette),
-                  _key(const Color(0xFFA855F7), 'Illustration', palette),
+                  if (f.faces.any((face) => !face.isHuman))
+                    _key(const Color(0xFFA855F7), 'Illustration', palette),
                 ]
               : [
                   _key(

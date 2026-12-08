@@ -340,17 +340,41 @@ class AIService {
 
       final provenance = await MediaProvenanceService().analyzeFile(filePath);
       final isLiveCamera = source == MediaSource.camera;
-      final primaryBox = multi.faces.first.rect;
-      final isCameraCapturingAnotherScreen = isLiveCamera &&
-          LivestreamScreenshotDetector.hasPhotographedDeviceScreen(
-            decoded,
-            faceRect: primaryBox,
-          );
-      final hasLivestreamOrScreenUi = !provenance.isAiGenerated &&
+      final isPhysicalCameraCapture =
+          isLiveCamera || provenance.isCameraOriginal;
+
+      // Locate the dominant human face so screen/UI checks exclude the main
+      // subject rather than a tiny top-left browser avatar.
+      var maxHumanFaceArea = 0;
+      BoxRect primaryBox = multi.faces.first.rect;
+      for (final r in multi.faces) {
+        if (r.kind == FaceKind.human) {
+          final area = r.rect.width * r.rect.height;
+          if (area > maxHumanFaceArea) {
+            maxHumanFaceArea = area;
+            primaryBox = r.rect;
+          }
+        }
+      }
+
+      final hasScreenUiOverlay =
           LivestreamScreenshotDetector.hasScreenCaptureOrUiOverlay(
             decoded,
             faceRect: primaryBox,
           );
+      final isCapturingAnotherScreen = isPhysicalCameraCapture &&
+          (LivestreamScreenshotDetector.hasPhotographedDeviceScreen(
+                decoded,
+                faceRect: primaryBox,
+              ) ||
+              hasScreenUiOverlay);
+      final hasLivestreamOrScreenUi = !isPhysicalCameraCapture &&
+          !provenance.isAiGenerated &&
+          hasScreenUiOverlay;
+      final activeThresholds = (isCapturingAnotherScreen &&
+              thresholdsOverride == null)
+          ? const DecisionThresholds(realBelow: 0.45, aiAtOrAbove: 0.45)
+          : effectiveThresholds;
       final hasC2pa =
           provenance.forensicEvidence.any((e) => e.contains('C2PA'));
       final provenanceConfidence = hasC2pa ? 0.95 : 0.90;
@@ -377,7 +401,14 @@ class AIService {
           continue;
         }
 
-        if (humanClassified >= maxFacesPerImage || region.roiImage == null) {
+        final faceArea = region.rect.width * region.rect.height;
+        final isTinyScreenThumbnail = isCapturingAnotherScreen &&
+            maxHumanFaceArea > 0 &&
+            faceArea < (maxHumanFaceArea * 0.20);
+
+        if (isTinyScreenThumbnail ||
+            humanClassified >= maxFacesPerImage ||
+            region.roiImage == null) {
           findings.add(FaceFinding(
             index: faceIndex,
             rect: region.rect,
@@ -391,9 +422,11 @@ class AIService {
                   ),
             kind: FaceKind.human,
             verdict: FaceVerdict.notClassified,
-            note: region.roiImage == null
-                ? 'Face crop could not be extracted.'
-                : 'Skipped beyond $maxFacesPerImage-face per-image cap.',
+            note: isTinyScreenThumbnail
+                ? 'Small peripheral screen thumbnail excluded from primary verdict.'
+                : region.roiImage == null
+                    ? 'Face crop could not be extracted.'
+                    : 'Skipped beyond $maxFacesPerImage-face per-image cap.',
           ));
           continue;
         }
@@ -425,9 +458,9 @@ class AIService {
                 : null,
           );
 
-          var verdict = effectiveThresholds.verdictFor(faceRes.fakeProbability);
+          var verdict = activeThresholds.verdictFor(faceRes.fakeProbability);
           var note = '';
-          final demoteToReal = !isCameraCapturingAnotherScreen &&
+          final demoteToReal = !isCapturingAnotherScreen &&
               (isLiveCamera ||
                   (!provenance.isAiGenerated &&
                       (provenance.isCameraOriginal ||
@@ -520,7 +553,12 @@ class AIService {
       double sceneConfidence = 0.0;
       if (humanClassifiedFindings.isNotEmpty) {
         if (sceneVerdict == SceneVerdict.allAi) {
-          sceneConfidence = humanClassifiedFindings
+          final aiFindings = humanClassifiedFindings
+              .where((f) => f.verdict == FaceVerdict.ai)
+              .toList();
+          final sourcePool =
+              aiFindings.isNotEmpty ? aiFindings : humanClassifiedFindings;
+          sceneConfidence = sourcePool
               .map((f) => f.confidence ?? 0.5)
               .reduce((a, b) => a > b ? a : b);
           if (!isLiveCamera && provenance.isAiGenerated) {
@@ -737,22 +775,28 @@ class AIService {
 
       final provenance = await MediaProvenanceService().analyzeFile(filePath);
       final isLiveCamera = source == MediaSource.camera;
-      final isCameraCapturingAnotherScreen = isLiveCamera &&
-          LivestreamScreenshotDetector.hasPhotographedDeviceScreen(
-            fullScreenProbeFrame,
-            faceRect: detectedVideoFace,
-          );
-      final promotedByProvenance = !isLiveCamera &&
-          !tfliteResult.isFake &&
-          provenance.isAiGenerated;
-      final hasLivestreamOrScreenUi = tfliteResult.isFake &&
-          !provenance.isAiGenerated &&
+      final isPhysicalCameraCapture =
+          isLiveCamera || provenance.isCameraOriginal;
+      final hasVideoScreenUiOverlay =
           LivestreamScreenshotDetector.hasScreenCaptureOrUiOverlay(
             fullScreenProbeFrame,
             faceRect: detectedVideoFace,
           );
+      final isCapturingAnotherScreen = isPhysicalCameraCapture &&
+          (LivestreamScreenshotDetector.hasPhotographedDeviceScreen(
+                fullScreenProbeFrame,
+                faceRect: detectedVideoFace,
+              ) ||
+              hasVideoScreenUiOverlay);
+      final promotedByProvenance = !isLiveCamera &&
+          !tfliteResult.isFake &&
+          provenance.isAiGenerated;
+      final hasLivestreamOrScreenUi = tfliteResult.isFake &&
+          !isPhysicalCameraCapture &&
+          !provenance.isAiGenerated &&
+          hasVideoScreenUiOverlay;
       final demotedLivestreamOrFilter = tfliteResult.isFake &&
-          !isCameraCapturingAnotherScreen &&
+          !isCapturingAnotherScreen &&
           (isLiveCamera ||
               (!provenance.isAiGenerated &&
                   (provenance.isCameraOriginal ||

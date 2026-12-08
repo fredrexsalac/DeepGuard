@@ -64,39 +64,59 @@ class PredictionResult {
     return null;
   }
 
-  /// User-facing classification label.
+  /// User-facing classification label: strictly AUTHENTIC or MANIPULATED for
+  /// all evaluated human-face media (matching the thesis confusion matrix).
   String get resultLabel {
     final sv = effectiveSceneVerdict;
     if (sv == SceneVerdict.noSupportedFace) return 'NO FACE DETECTED';
     if (sv == SceneVerdict.unsupportedIllustration) return 'UNSUPPORTED';
-    if (sv == SceneVerdict.inconclusive) return 'INCONCLUSIVE';
-    if (sv == SceneVerdict.mixed) return 'MIXED';
+    if (sv == SceneVerdict.allAi || sv == SceneVerdict.mixed) {
+      return 'MANIPULATED';
+    }
+    if (sv == SceneVerdict.allReal) return 'AUTHENTIC';
     if (status == PredictionStatus.error) return 'FAILED';
     if (result == null) return 'Pending';
     return result == DetectionResult.authentic ? 'AUTHENTIC' : 'MANIPULATED';
   }
 
-  /// Human-readable overall scene summary for multi-face & non-binary outcomes.
+  /// Human-readable overall scene summary aligned with binary thesis verdicts.
   String get sceneSummaryLabel {
     final sv = effectiveSceneVerdict;
     if (sv != null) {
       return switch (sv) {
-        SceneVerdict.allReal => 'All REAL',
-        SceneVerdict.allAi => 'All A.I.',
-        SceneVerdict.mixed => 'Mixed',
-        SceneVerdict.inconclusive => 'Inconclusive',
+        SceneVerdict.allReal => 'AUTHENTIC (Real)',
+        SceneVerdict.allAi || SceneVerdict.mixed => 'MANIPULATED (Fake)',
+        SceneVerdict.inconclusive =>
+          result == DetectionResult.manipulated
+              ? 'MANIPULATED (Fake)'
+              : 'AUTHENTIC (Real)',
         SceneVerdict.unsupportedIllustration => 'Unsupported illustration',
         SceneVerdict.noSupportedFace => 'No supported face detected',
       };
     }
     if (status == PredictionStatus.error) return 'Analysis error';
-    return result == DetectionResult.authentic ? 'REAL' : 'A.I.';
+    return result == DetectionResult.authentic
+        ? 'AUTHENTIC (Real)'
+        : 'MANIPULATED (Fake)';
+  }
+
+  DetectionResult? get _effectiveBinaryResult {
+    if (result != null) return result;
+    final sv = effectiveSceneVerdict;
+    if (sv == SceneVerdict.allAi || sv == SceneVerdict.mixed) {
+      return DetectionResult.manipulated;
+    }
+    if (sv == SceneVerdict.allReal) {
+      return DetectionResult.authentic;
+    }
+    return null;
   }
 
   /// Internal model/dataset class label (Real / Fake) preserved unchanged.
   String get internalClassLabel {
-    if (result == null) return 'Unknown';
-    return result == DetectionResult.authentic ? 'Real' : 'Fake';
+    final eff = _effectiveBinaryResult;
+    if (eff == null) return 'Unknown';
+    return eff == DetectionResult.authentic ? 'Real' : 'Fake';
   }
 
   bool get isHighConfidence => confidencePercentage >= 70;
@@ -104,37 +124,42 @@ class PredictionResult {
       confidencePercentage >= 40 && confidencePercentage < 70;
 
   Color get resultColor {
-    if (result == null) return DeepGuardColors.textMuted;
-    return result == DetectionResult.authentic
+    final eff = _effectiveBinaryResult;
+    if (eff == null) return DeepGuardColors.textMuted;
+    return eff == DetectionResult.authentic
         ? DeepGuardColors.authentic
         : DeepGuardColors.fake;
   }
 
   Color get resultTextColor {
-    if (result == null) return DeepGuardColors.textMuted;
-    return result == DetectionResult.authentic
+    final eff = _effectiveBinaryResult;
+    if (eff == null) return DeepGuardColors.textMuted;
+    return eff == DetectionResult.authentic
         ? DeepGuardColors.authenticText
         : DeepGuardColors.fakeText;
   }
 
   /// Theme-aware graphic/badge color for Light and Dark modes.
   Color resultColorFor(DeepGuardPalette palette) {
-    if (result == null) return palette.textMuted;
-    return result == DetectionResult.authentic
+    final eff = _effectiveBinaryResult;
+    if (eff == null) return palette.textMuted;
+    return eff == DetectionResult.authentic
         ? palette.realClassification
         : palette.aiClassification;
   }
 
   /// Theme-aware normal-text color guaranteed >= 4.5:1 in Light and Dark modes.
   Color resultTextColorFor(DeepGuardPalette palette) {
-    if (result == null) return palette.textMuted;
-    return result == DetectionResult.authentic ? palette.realText : palette.aiText;
+    final eff = _effectiveBinaryResult;
+    if (eff == null) return palette.textMuted;
+    return eff == DetectionResult.authentic ? palette.realText : palette.aiText;
   }
 
   /// Theme-aware soft container background color for verdict cards/chips.
   Color resultContainerFor(DeepGuardPalette palette) {
-    if (result == null) return palette.surfaceElevated;
-    return result == DetectionResult.authentic
+    final eff = _effectiveBinaryResult;
+    if (eff == null) return palette.surfaceElevated;
+    return eff == DetectionResult.authentic
         ? palette.realContainer
         : palette.aiContainer;
   }
@@ -142,8 +167,9 @@ class PredictionResult {
   IconData get resultIcon {
     if (status == PredictionStatus.processing) return Icons.hourglass_top_rounded;
     if (status == PredictionStatus.error) return Icons.error_outline_rounded;
-    if (result == null) return Icons.help_outline_rounded;
-    return result == DetectionResult.authentic
+    final eff = _effectiveBinaryResult;
+    if (eff == null) return Icons.help_outline_rounded;
+    return eff == DetectionResult.authentic
         ? Icons.verified_rounded
         : Icons.warning_amber_rounded;
   }

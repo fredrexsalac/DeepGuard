@@ -206,14 +206,19 @@ class LivestreamScreenshotDetector {
     return flatRunCount >= 5 && crispEdgeCount >= 12;
   }
 
-  /// Returns `true` when a hardware-camera photo appears to be capturing
-  /// **another phone or monitor screen** (a glowing inner display framed by
-  /// dark device bezels on opposite edges) rather than a direct live face.
+  /// Returns `true` when a hardware-camera photo or video frame appears to be
+  /// capturing **another phone, laptop, or desktop monitor screen** rather than
+  /// a direct live face in the physical world.
   ///
-  /// When true, the caller should NOT blindly override a `MANIPULATED` verdict
-  /// to `AUTHENTIC` just because `MediaSource.camera` was used, since the
-  /// screen being photographed may be playing AI-generated or manipulated
-  /// content.
+  /// Detects four distinct screen-recapture signatures so close-up laptop
+  /// browser shots (without visible outer dark bezels) are caught alongside
+  /// full-device shots:
+  ///   1. Opposite-edge dark device bezels framing a brighter display.
+  ///   2. Single-edge full-width laptop bezel / Windows-macOS taskbar strip.
+  ///   3. Long straight horizontal browser/window UI divider lines outside the
+  ///      detected face.
+  ///   4. Close-up LCD/OLED pixel-grid moiré & RGB subpixel chromatic
+  ///      alternation inside macro-smooth patches.
   static bool hasPhotographedDeviceScreen(
     img.Image image, {
     BoxRect? faceRect,
@@ -243,10 +248,187 @@ class LivestreamScreenshotDetector {
     bool isBezel(double bandMean) =>
         bandMean < 80.0 && (innerMean - bandMean) >= 35.0;
 
-    final leftRightBezel = isBezel(leftMean) && isBezel(rightMean);
-    final topBottomBezel = isBezel(topMean) && isBezel(bottomMean);
+    // 1. Dual opposite dark bezels (phone or full monitor in frame)
+    if ((isBezel(leftMean) && isBezel(rightMean)) ||
+        (isBezel(topMean) && isBezel(bottomMean))) {
+      return true;
+    }
 
-    return leftRightBezel || topBottomBezel;
+    // 2. Single-edge full-width laptop bezel / dark OS taskbar across all 3
+    //    horizontal thirds (unlike a person's shoulders centered at the bottom).
+    if (_hasFullWidthLaptopBezelOrTaskbar(image, innerMean)) {
+      return true;
+    }
+
+    // 3. Straight horizontal browser / search-bar / window UI dividers outside
+    //    the face bounding box.
+    if (_hasStraightBrowserOrWindowDividers(image, faceRect: faceRect)) {
+      return true;
+    }
+
+    // 4. Close-up LCD/OLED pixel-grid moiré & subpixel oscillation when zoomed
+    //    in so closely that neither bezels nor browser toolbars are in view.
+    if (_hasCloseUpLcdMoire(image)) {
+      return true;
+    }
+
+    return false;
+  }
+
+  static bool _hasFullWidthLaptopBezelOrTaskbar(
+    img.Image image,
+    double innerMean,
+  ) {
+    final w = image.width;
+    final h = image.height;
+    final bandH = math.max(6, (h * 0.10).round());
+    final t1 = w ~/ 3;
+    final t2 = (w * 2) ~/ 3;
+
+    bool isUniformDarkHorizontalBar(int y0, int y1) {
+      final mLeft = _meanLumaRect(image, 0, y0, t1, y1);
+      final mMid = _meanLumaRect(image, t1, y0, t2, y1);
+      final mRight = _meanLumaRect(image, t2, y0, w, y1);
+      final avg = (mLeft + mMid + mRight) / 3.0;
+      final spread =
+          math.max(mLeft, math.max(mMid, mRight)) -
+          math.min(mLeft, math.min(mMid, mRight));
+      return mLeft < 75.0 &&
+          mMid < 75.0 &&
+          mRight < 75.0 &&
+          spread <= 24.0 &&
+          (innerMean - avg) >= 42.0;
+    }
+
+    return isUniformDarkHorizontalBar(0, bandH) ||
+        isUniformDarkHorizontalBar(h - bandH, h);
+  }
+
+  static bool _hasStraightBrowserOrWindowDividers(
+    img.Image image, {
+    BoxRect? faceRect,
+  }) {
+    final w = image.width;
+    final h = image.height;
+    if (w < 80 || h < 80) return false;
+
+    final exLeft = faceRect != null
+        ? math.max(0, faceRect.left - 6)
+        : (w * 0.30).round();
+    final exRight = faceRect != null
+        ? math.min(w, faceRect.right + 6)
+        : (w * 0.70).round();
+    final exTop = faceRect != null
+        ? math.max(0, faceRect.top - 6)
+        : (h * 0.25).round();
+    final exBottom = faceRect != null
+        ? math.min(h, faceRect.bottom + 6)
+        : (h * 0.75).round();
+
+    final stepX = math.max(1, w ~/ 64);
+    final stepY = math.max(2, h ~/ 96);
+    final dividerRows = <int>[];
+
+    for (var y = 3; y < h - 3; y += stepY) {
+      final inFaceY = y >= exTop && y < exBottom;
+      var tested = 0;
+      var posJump = 0;
+      var negJump = 0;
+
+      for (var x = 0; x < w; x += stepX) {
+        if (inFaceY && x >= exLeft && x < exRight) continue;
+        tested++;
+        final above = _luma(image.getPixel(x, y - 2));
+        final below = _luma(image.getPixel(x, y + 2));
+        final diff = below - above;
+        if (diff >= 22) {
+          posJump++;
+        } else if (diff <= -22) {
+          negJump++;
+        }
+      }
+
+      if (tested < 16) continue;
+      final dominant = math.max(posJump, negJump) / tested;
+      if (dominant >= 0.65) {
+        return true;
+      }
+      if (dominant >= 0.52) {
+        if (dividerRows.isEmpty || (y - dividerRows.last) >= 10) {
+          dividerRows.add(y);
+          if (dividerRows.length >= 2) return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  static bool _hasCloseUpLcdMoire(img.Image image) {
+    final w = image.width;
+    final h = image.height;
+    if (w < 96 || h < 96) return false;
+
+    const block = 16;
+    final stepBlockX = math.max(block, w ~/ 10);
+    final stepBlockY = math.max(block, h ~/ 10);
+
+    var smoothBlocks = 0;
+    var moireBlocks = 0;
+
+    for (var by = 0; by + block <= h; by += stepBlockY) {
+      for (var bx = 0; bx + block <= w; bx += stepBlockX) {
+        // Check macro smoothness: compare quadrant means so real scene edges
+        // (hair, glasses, wall borders) are skipped.
+        final qTL = _meanLumaRect(image, bx, by, bx + 8, by + 8);
+        final qTR = _meanLumaRect(image, bx + 8, by, bx + 16, by + 8);
+        final qBL = _meanLumaRect(image, bx, by + 8, bx + 8, by + 16);
+        final qBR = _meanLumaRect(image, bx + 8, by + 8, bx + 16, by + 16);
+        final qMax = math.max(math.max(qTL, qTR), math.max(qBL, qBR));
+        final qMin = math.min(math.min(qTL, qTR), math.min(qBL, qBR));
+        final mean = (qTL + qTR + qBL + qBR) / 4.0;
+        if ((qMax - qMin) > 14.0 || mean < 45.0 || mean > 240.0) {
+          continue;
+        }
+
+        smoothBlocks++;
+        var lumaReversals = 0;
+        var chromaReversals = 0;
+        var samples = 0;
+
+        for (var y = by; y < by + block; y += 2) {
+          for (var x = bx; x < bx + block - 2; x++) {
+            final p0 = image.getPixel(x, y);
+            final p1 = image.getPixel(x + 1, y);
+            final p2 = image.getPixel(x + 2, y);
+
+            final d1 = _luma(p1) - _luma(p0);
+            final d2 = _luma(p2) - _luma(p1);
+            if (d1 * d2 < 0 && d1.abs() >= 6 && d2.abs() >= 6) {
+              lumaReversals++;
+            }
+
+            final rb0 = p0.r.toInt() - p0.b.toInt();
+            final rb1 = p1.r.toInt() - p1.b.toInt();
+            final rb2 = p2.r.toInt() - p2.b.toInt();
+            final cd1 = rb1 - rb0;
+            final cd2 = rb2 - rb1;
+            if (cd1 * cd2 < 0 && cd1.abs() >= 7 && cd2.abs() >= 7) {
+              chromaReversals++;
+            }
+            samples++;
+          }
+        }
+
+        if (samples > 0 &&
+            (lumaReversals / samples) >= 0.22 &&
+            (chromaReversals / samples) >= 0.16) {
+          moireBlocks++;
+        }
+      }
+    }
+
+    return smoothBlocks >= 4 && (moireBlocks / smoothBlocks) >= 0.25;
   }
 
   static double _meanLumaRect(

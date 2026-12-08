@@ -46,25 +46,51 @@ class ResultScreen extends StatelessWidget {
   /// Primary user-facing classification label.
   String get _displayLabel => result.resultLabel;
 
-  /// Internal model/dataset class preserved unchanged (Real / Fake / Mixed / Unknown).
+  /// Internal model/dataset class preserved unchanged (Real / Fake / Unsupported).
   String get _internalClass {
     final sv = result.effectiveSceneVerdict;
-    if (sv == SceneVerdict.mixed) return 'Mixed';
-    if (sv == SceneVerdict.inconclusive) return 'Inconclusive';
     if (sv == SceneVerdict.unsupportedIllustration) return 'Unsupported';
+    if (sv == SceneVerdict.allAi || sv == SceneVerdict.mixed) return 'Fake';
+    if (sv == SceneVerdict.allReal) return 'Real';
     if (result.result == null) return 'Unknown';
     return result.result == DetectionResult.authentic ? 'Real' : 'Fake';
   }
 
-  bool get _isAuthentic => result.result == DetectionResult.authentic;
+  bool get _isAuthentic {
+    final sv = result.effectiveSceneVerdict;
+    if (sv == SceneVerdict.allAi || sv == SceneVerdict.mixed) return false;
+    if (sv == SceneVerdict.allReal) return true;
+    return result.result == DetectionResult.authentic;
+  }
+
   bool get _isError => result.status == PredictionStatus.error;
   bool get _isImage => result.mediaType == MediaType.image;
   SceneVerdict? get _scene => result.effectiveSceneVerdict;
   List<FaceFinding> get _faces => result.framing?.faces ?? const [];
   bool get _isNonBinaryScene =>
-      _scene == SceneVerdict.mixed ||
-      _scene == SceneVerdict.inconclusive ||
       _scene == SceneVerdict.unsupportedIllustration;
+
+  String get _verdictExplanation {
+    if (_scene == SceneVerdict.unsupportedIllustration) {
+      return 'Stylized artwork detected (${_faces.length} face${_faces.length == 1 ? '' : 's'}). The human-face classifier is not validated for illustrations.';
+    }
+    final classifiedHumans = _faces
+        .where((f) =>
+            f.isHuman &&
+            (f.verdict == FaceVerdict.real || f.verdict == FaceVerdict.ai))
+        .toList();
+    if (classifiedHumans.length > 1) {
+      final aiCount =
+          classifiedHumans.where((f) => f.verdict == FaceVerdict.ai).length;
+      if (!_isAuthentic) {
+        return 'AI generation or manipulation detected in $aiCount of ${classifiedHumans.length} analyzed faces.';
+      }
+      return 'No AI manipulation detected across all ${classifiedHumans.length} analyzed faces.';
+    }
+    return _isAuthentic
+        ? 'No AI manipulation detected in this ${_isImage ? "image" : "video"}.'
+        : 'AI generation or manipulation detected in this ${_isImage ? "image" : "video"}.';
+  }
 
   String? get _verdictKey {
     if (result.result == null) return null;
@@ -182,13 +208,9 @@ class ResultScreen extends StatelessWidget {
                           header: true,
                           label: _scene == SceneVerdict.unsupportedIllustration
                               ? 'Classification Result: Unsupported illustration. Stylized artwork detected; human-face classifier not validated for illustrations.'
-                              : _scene == SceneVerdict.inconclusive
-                                  ? 'Classification Result: INCONCLUSIVE. Model probability is undecided.'
-                                  : _scene == SceneVerdict.mixed
-                                      ? 'Classification Result: MIXED. Different faces received different classifications.'
-                                      : _isAuthentic
-                                          ? 'Classification Result: AUTHENTIC. Media shows no detected AI manipulation patterns.'
-                                          : 'Classification Result: MANIPULATED. Media shows patterns consistent with AI generation or manipulation.',
+                              : _isAuthentic
+                                  ? 'Classification Result: AUTHENTIC. Media shows no detected AI manipulation patterns.'
+                                  : 'Classification Result: MANIPULATED. Media shows patterns consistent with AI generation or manipulation.',
                           child: Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 18,
@@ -246,15 +268,7 @@ class ResultScreen extends StatelessWidget {
 
                         // Short explanation
                         Text(
-                          _scene == SceneVerdict.unsupportedIllustration
-                              ? 'Stylized artwork detected (${_faces.length} face${_faces.length == 1 ? '' : 's'}). The human-face classifier is not validated for illustrations.'
-                              : _scene == SceneVerdict.inconclusive
-                                  ? 'Model score is inside the undecided band. No forced REAL or A.I. verdict was assigned.'
-                                  : _scene == SceneVerdict.mixed
-                                      ? 'Mixed scene: detected faces received different individual classifications.'
-                                      : _isAuthentic
-                                          ? 'No AI manipulation detected in this ${_isImage ? "image" : "video"}.'
-                                          : 'AI generation or manipulation detected in this ${_isImage ? "image" : "video"}.',
+                          _verdictExplanation,
                           textAlign: TextAlign.center,
                           style: TextStyle(
                             color: palette.textSecondary,
@@ -319,16 +333,20 @@ class ResultScreen extends StatelessWidget {
                         palette: palette,
                       );
                       final classTile = _MetricSummaryTile(
-                        icon: result.resultIcon,
-                        label: _faces.length > 1 || _isNonBinaryScene
-                            ? 'Scene Summary'
-                            : 'Model Class',
-                        value: _faces.length > 1 || _isNonBinaryScene
+                        icon: _isNonBinaryScene
+                            ? Icons.info_outline_rounded
+                            : (_isAuthentic
+                                ? Icons.verified_rounded
+                                : Icons.warning_amber_rounded),
+                        label: 'Model Class',
+                        value: _isNonBinaryScene
                             ? result.sceneSummaryLabel
                             : '$_displayLabel ($_internalClass)',
                         valueColor: _isNonBinaryScene
                             ? palette.warningText
-                            : verdictTextColor,
+                            : (_isAuthentic
+                                ? palette.realText
+                                : palette.aiText),
                         palette: palette,
                       );
 

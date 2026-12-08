@@ -97,14 +97,15 @@ void main() {
   });
 
   group('DecisionThresholds & summariseScene', () {
-    test('provisional thresholds map low/mid/high probabilities cleanly', () {
-      const t = DecisionThresholds.defaults; // 0.40 / 0.60
+    test('default binary 0.50 threshold maps strictly to REAL or A.I.', () {
+      const t = DecisionThresholds.defaults; // 0.50 / 0.50
       expect(t.verdictFor(0.15), FaceVerdict.real);
-      expect(t.verdictFor(0.50), FaceVerdict.inconclusive);
+      expect(t.verdictFor(0.49), FaceVerdict.real);
+      expect(t.verdictFor(0.50), FaceVerdict.ai);
       expect(t.verdictFor(0.82), FaceVerdict.ai);
     });
 
-    test('summariseScene produces all 6 required scene outcomes', () {
+    test('summariseScene enforces strict binary MANIPULATED if any face is A.I.', () {
       const r = BoxRect(10, 10, 50, 50);
       expect(summariseScene(const []), SceneVerdict.noSupportedFace);
       expect(
@@ -117,18 +118,6 @@ void main() {
           ),
         ]),
         SceneVerdict.unsupportedIllustration,
-      );
-      expect(
-        summariseScene(const [
-          FaceFinding(
-            index: 1,
-            rect: r,
-            kind: FaceKind.human,
-            verdict: FaceVerdict.inconclusive,
-            fakeProbability: 0.50,
-          ),
-        ]),
-        SceneVerdict.inconclusive,
       );
       expect(
         summariseScene(const [
@@ -161,6 +150,7 @@ void main() {
         ]),
         SceneVerdict.allAi,
       );
+      // Multi-face where 1 of 3 faces is A.I. -> overall MANIPULATED (allAi)
       expect(
         summariseScene(const [
           FaceFinding(
@@ -185,7 +175,7 @@ void main() {
             fakeProbability: 0.18,
           ),
         ]),
-        SceneVerdict.mixed,
+        SceneVerdict.allAi,
       );
     });
   });
@@ -254,7 +244,7 @@ void main() {
       if (await tempDir.exists()) await tempDir.delete(recursive: true);
     });
 
-    testWidgets('renders MIXED 3-face result with per-face classifications', (tester) async {
+    testWidgets('renders MANIPULATED binary verdict on 3-face scene with 1 A.I. face while listing each face', (tester) async {
       final framing = AnalysisFraming(
         frameWidth: 300,
         frameHeight: 200,
@@ -287,12 +277,13 @@ void main() {
       );
 
       final result = PredictionResult(
-        id: 'mixed-1',
+        id: 'multi-ai-1',
         filePath: sampleImg.path,
         mediaType: MediaType.image,
         status: PredictionStatus.completed,
-        sceneVerdict: SceneVerdict.mixed,
-        confidence: 0.86,
+        result: DetectionResult.manipulated,
+        sceneVerdict: summariseScene(framing.faces),
+        confidence: 0.89,
         framing: framing,
       );
 
@@ -307,7 +298,12 @@ void main() {
       ));
       await tester.pump(const Duration(milliseconds: 100));
 
-      expect(find.text('MIXED'), findsOneWidget);
+      expect(find.text('MANIPULATED'), findsOneWidget);
+      expect(find.text('MIXED'), findsNothing);
+      expect(
+        find.text('AI generation or manipulation detected in 1 of 3 analyzed faces.'),
+        findsOneWidget,
+      );
       expect(find.text('Detected Faces (3)'), findsOneWidget);
       expect(find.text('Face 1 — REAL'), findsOneWidget);
       expect(find.text('Face 2 — A.I.'), findsOneWidget);

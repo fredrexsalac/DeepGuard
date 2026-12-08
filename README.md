@@ -9,7 +9,7 @@ DeepGuard (`v1.3.0`) is an offline-capable Flutter mobile application that evalu
 ## Key Features
 
 - **On-Device Image & Video Detection** — Upload from gallery or capture directly with your device camera (`JPG`, `PNG`, `WEBP`, `BMP`, `GIF`, `HEIC`, `MP4`, `MOV`, `AVI` up to `100 MB`).
-- **Multi-Face Detection & Per-Face Classification** — Locates all visible human faces (using full-frame + overlapping multi-scale tiles and Non-Maximum Suppression), crops an aspect-preserving `1.6×` region of interest per face, and classifies each face independently (`All REAL`, `All A.I.`, `Mixed`, or `Inconclusive`).
+- **Multi-Face Detection & Binary Thesis Verdict** — Locates all visible human faces (using full-frame + overlapping multi-scale tiles and Non-Maximum Suppression), crops an aspect-preserving `1.6×` region of interest per face, and classifies each face independently at the `0.50` sigmoid threshold—reporting **`MANIPULATED`** if any face is `A.I.` and **`AUTHENTIC`** if all faces are `REAL` (while still showing every individual face below).
 - **Stylized & Illustrated Face Pathway** — Separate pure-Dart LBP cascade detector (`lbpcascade_animeface.xml`, MIT License) identifies anime, manga, manhwa, and cartoon faces and reports them transparently as **Unsupported Illustration** rather than silently rejecting them or misapplying the human-face classifier.
 - **224×224 Spatial & 16-Frame Video Pipeline** — Evaluates `224×224` RGB face crops for images and **16 uniformly sampled `224×224` RGB frames** across video clips.
 - **On-Device Grad-CAM Visual Explainability** — Generates `64×64` spatial activation heatmaps (`efficientnetb0/top_activation`) for images and highlights the **Top 3 most influential frames** out of the 16 sampled video frames.

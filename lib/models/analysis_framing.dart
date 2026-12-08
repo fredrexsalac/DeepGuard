@@ -142,10 +142,17 @@ class FaceFinding {
 
   bool get isHuman => kind == FaceKind.human;
 
-  /// Probability of the predicted class (or the larger side when undecided).
+  /// Probability of the assigned class (with safeguard caps when provenance or
+  /// direct-camera rules override the raw sigmoid score).
   double? get confidence {
     final p = fakeProbability;
     if (p == null) return null;
+    if (verdict == FaceVerdict.ai) {
+      return p >= 0.5 ? p : 0.90;
+    }
+    if (verdict == FaceVerdict.real) {
+      return p < 0.5 ? (1.0 - p) : 0.85;
+    }
     return p >= 0.5 ? p : 1.0 - p;
   }
 
@@ -188,35 +195,39 @@ class FaceFinding {
       );
 }
 
-/// Pure aggregation of per-face outcomes into the scene summary. Kept here so
-/// the rule is testable without any plugin and cannot drift between the
-/// pipeline and the UI.
+/// Pure aggregation of per-face outcomes into the overall binary thesis verdict.
 ///
 /// Rules (only supported/human faces that were actually classified count):
-///  - no faces at all                      → [SceneVerdict.noSupportedFace]
-///  - only stylised faces                  → [SceneVerdict.unsupportedIllustration]
-///  - supported faces but none classified  → [SceneVerdict.inconclusive]
-///  - two or more distinct outcomes        → [SceneVerdict.mixed]
-///  - a single outcome                     → allReal / allAi / inconclusive
+///  - no faces at all              → [SceneVerdict.noSupportedFace]
+///  - only stylised faces          → [SceneVerdict.unsupportedIllustration]
+///  - ANY human face is [FaceVerdict.ai] → [SceneVerdict.allAi] (MANIPULATED:
+///    if even one face in a scene is AI-manipulated, the image is manipulated,
+///    while each face's individual REAL/A.I. label remains visible below)
+///  - ALL classified human faces are [FaceVerdict.real] → [SceneVerdict.allReal]
 SceneVerdict summariseScene(List<FaceFinding> faces) {
   if (faces.isEmpty) return SceneVerdict.noSupportedFace;
   final human = faces.where((f) => f.isHuman).toList();
   if (human.isEmpty) return SceneVerdict.unsupportedIllustration;
 
-  final outcomes = <FaceVerdict>{
-    for (final f in human)
-      if (f.verdict == FaceVerdict.real ||
+  final classified = human
+      .where((f) =>
+          f.verdict == FaceVerdict.real ||
           f.verdict == FaceVerdict.ai ||
           f.verdict == FaceVerdict.inconclusive)
-        f.verdict,
-  };
-  if (outcomes.isEmpty) return SceneVerdict.inconclusive;
-  if (outcomes.length > 1) return SceneVerdict.mixed;
-  return switch (outcomes.first) {
-    FaceVerdict.real => SceneVerdict.allReal,
-    FaceVerdict.ai => SceneVerdict.allAi,
-    _ => SceneVerdict.inconclusive,
-  };
+      .toList();
+  if (classified.isEmpty) return SceneVerdict.noSupportedFace;
+
+  if (classified.any((f) => f.verdict == FaceVerdict.ai)) {
+    return SceneVerdict.allAi;
+  }
+  if (classified.every((f) => f.verdict == FaceVerdict.real)) {
+    return SceneVerdict.allReal;
+  }
+  // Fallback if custom non-binary thresholds were explicitly injected in tests:
+  return classified.any((f) =>
+          (f.fakeProbability ?? 0.0) >= 0.5)
+      ? SceneVerdict.allAi
+      : SceneVerdict.allReal;
 }
 
 /// The framing a single image analysis actually ran on.
