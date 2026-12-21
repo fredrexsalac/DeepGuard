@@ -460,18 +460,28 @@ class AIService {
 
           var verdict = activeThresholds.verdictFor(faceRes.fakeProbability);
           var note = '';
-          final demoteToReal = !isCapturingAnotherScreen &&
-              (isLiveCamera ||
-                  (!provenance.isAiGenerated &&
-                      (provenance.isCameraOriginal ||
-                          provenance.sourceApp.contains('TikTok') ||
-                          provenance.sourceApp.contains('Device Screen Capture') ||
-                          hasLivestreamOrScreenUi)));
+          final isSocialOrScreenCapture =
+              provenance.sourceApp.contains('TikTok') ||
+                  provenance.sourceApp.contains('Device Screen Capture') ||
+                  hasLivestreamOrScreenUi;
+          final demoteToReal = shouldDemoteAiToReal(
+            fakeProbability: faceRes.fakeProbability,
+            isLiveCamera: isLiveCamera,
+            isCameraOriginal: provenance.isCameraOriginal,
+            isCapturingAnotherScreen: isCapturingAnotherScreen,
+            hasAiGeneratorProvenance: provenance.isAiGenerated,
+            isSocialOrScreenCapture: isSocialOrScreenCapture,
+          );
           if (verdict == FaceVerdict.ai && demoteToReal) {
             verdict = FaceVerdict.real;
             note = isLiveCamera
                 ? 'Direct hardware camera capture'
                 : 'Livestream/screen-capture safeguard';
+          } else if (verdict == FaceVerdict.ai &&
+              isSocialOrScreenCapture &&
+              !isLiveCamera &&
+              faceRes.fakeProbability >= strongAiOverrideThreshold) {
+            note = 'Strong A.I. face signal — screen-capture safeguard not applied';
           } else if (!isLiveCamera &&
               verdict == FaceVerdict.real &&
               provenance.isAiGenerated) {
@@ -788,44 +798,92 @@ class AIService {
                 faceRect: detectedVideoFace,
               ) ||
               hasVideoScreenUiOverlay);
+
+      // Select top 3 distinct face-focused keyframes for Grad-CAM AND spatial
+      // StyleGAN/deepfake cross-verification using the stronger image model.
+      final vMaps = tfliteResult.videoHeatmaps;
+      final vScores = tfliteResult.videoFrameScores;
+      final topIndices = (vScores != null &&
+              vScores.length == InferenceTensors.videoFrames)
+          ? selectTopKeyVideoFrameIndices(
+              scores: vScores,
+              hasFace: prepared.hasFace,
+              isOutro: prepared.isOutro,
+              sourceKeys: prepared.sourceKeys,
+              topK: 3,
+            )
+          : List<int>.generate(
+              frames.length >= 3 ? 3 : frames.length,
+              (i) => frames.length <= 1
+                  ? 0
+                  : ((i * (frames.length - 1)) / 2).round(),
+            );
+
+      final spatialFaceProbs = <double>[];
+      if (!isLiveCamera || isCapturingAnotherScreen) {
+        for (final idx in topIndices) {
+          if (idx < 0 || idx >= frames.length) continue;
+          try {
+            final spatialRes = await _tflite.analyzeImage(
+              frames[idx],
+              source: source,
+            );
+            spatialFaceProbs.add(spatialRes.fakeProbability);
+          } catch (e) {
+            dev.log(
+              '[AIService][VIDEO] spatial keyframe check skipped (#$idx): $e',
+              name: 'DeepGuard',
+            );
+          }
+        }
+      }
+
+      final spatialCheck = evaluateVideoWithSpatialFaceCheck(
+        videoFakeProbability: tfliteResult.fakeProbability,
+        spatialKeyframeFakeProbs: spatialFaceProbs,
+      );
+
       final promotedByProvenance = !isLiveCamera &&
-          !tfliteResult.isFake &&
+          !spatialCheck.isFake &&
           provenance.isAiGenerated;
-      final hasLivestreamOrScreenUi = tfliteResult.isFake &&
-          !isPhysicalCameraCapture &&
-          !provenance.isAiGenerated &&
-          hasVideoScreenUiOverlay;
-      final demotedLivestreamOrFilter = tfliteResult.isFake &&
-          !isCapturingAnotherScreen &&
-          (isLiveCamera ||
-              (!provenance.isAiGenerated &&
-                  (provenance.isCameraOriginal ||
-                      provenance.sourceApp.contains('TikTok') ||
-                      provenance.sourceApp.contains('Device Screen Capture') ||
-                      hasLivestreamOrScreenUi)));
+      final hasSpatialAgreement =
+          tfliteResult.fakeProbability >= 0.50 &&
+          spatialFaceProbs.any((p) => p >= 0.50);
+      final demotedLivestreamOrFilter = spatialCheck.isFake &&
+          !spatialCheck.strongSpatialFake &&
+          !hasSpatialAgreement &&
+          shouldDemoteAiToReal(
+            fakeProbability: tfliteResult.fakeProbability,
+            isLiveCamera: isLiveCamera,
+            isCameraOriginal: provenance.isCameraOriginal,
+            isCapturingAnotherScreen: isCapturingAnotherScreen,
+            hasAiGeneratorProvenance: provenance.isAiGenerated,
+            isSocialOrScreenCapture:
+                provenance.sourceApp.contains('TikTok'),
+          );
       final effectiveFake =
-          (tfliteResult.isFake || promotedByProvenance) &&
+          (spatialCheck.isFake || promotedByProvenance) &&
               !demotedLivestreamOrFilter;
       final hasC2pa =
           provenance.forensicEvidence.any((e) => e.contains('C2PA'));
 
+      dev.log(
+        '[AIService][VIDEO][SPATIAL-CHECK] '
+        'videoP=${tfliteResult.fakeProbability.toStringAsFixed(4)} '
+        'spatialProbs=${spatialFaceProbs.map((p) => p.toStringAsFixed(4)).toList()} '
+        'strongSpatialFake=${spatialCheck.strongSpatialFake} '
+        'effectiveFake=$effectiveFake',
+        name: 'DeepGuard',
+      );
+
       // Build real Grad-CAM evidence for top 3 most influential FACE frames
       // (excluding any outro/blank or non-face frames and avoiding duplicates).
       GradCamEvidence? gradCam;
-      final vMaps = tfliteResult.videoHeatmaps;
-      final vScores = tfliteResult.videoFrameScores;
       if (vMaps != null &&
           vMaps.length == InferenceTensors.videoFrames &&
           vScores != null &&
           vScores.length == InferenceTensors.videoFrames) {
         final sequence = frames;
-        final topIndices = selectTopKeyVideoFrameIndices(
-          scores: vScores,
-          hasFace: prepared.hasFace,
-          isOutro: prepared.isOutro,
-          sourceKeys: prepared.sourceKeys,
-          topK: 3,
-        );
 
         final topFrames = topIndices.map((idx) {
           final thumb = InferenceTensors.resizeForImage(sequence[idx]);
@@ -849,11 +907,19 @@ class AIService {
         );
       }
 
+      final combinedResult = DeepGuardDetectionResult.fromFakeProbability(
+        fakeProbability: spatialCheck.effectiveFakeProbability,
+        latencyMs: tfliteResult.latencyMs,
+        imageHeatmap: tfliteResult.imageHeatmap,
+        videoHeatmaps: tfliteResult.videoHeatmaps,
+        videoFrameScores: tfliteResult.videoFrameScores,
+      );
+
       return _toPredictionResult(
         id,
         filePath,
         MediaType.video,
-        tfliteResult,
+        combinedResult,
         gradCam: gradCam,
         promotedByProvenance: promotedByProvenance,
         demotedToAuthentic: demotedLivestreamOrFilter,
@@ -1097,6 +1163,87 @@ class AIService {
       isOutro: outIsOutro,
       sourceKeys: outKeys,
       firstContentRawFrame: firstContentRaw ?? rawFrames.first,
+    );
+  }
+
+  /// Face-model probability at or above which a face is treated as a strong
+  /// A.I. / StyleGAN / deepfake signal. Social-app and screen-capture
+  /// safeguards (TikTok tag, screenshot, screen recording, livestream HUD) never
+  /// flip such a face back to AUTHENTIC. Only a genuine direct hardware-camera
+  /// capture (or a camera-original file) still keeps the camera safeguard.
+  static const double strongAiOverrideThreshold = 0.75;
+
+  /// Decides whether a face the model scored as A.I. should be demoted to REAL
+  /// by the camera / social-app / screen-capture safeguards.
+  static bool shouldDemoteAiToReal({
+    required double fakeProbability,
+    required bool isLiveCamera,
+    required bool isCameraOriginal,
+    required bool isCapturingAnotherScreen,
+    required bool hasAiGeneratorProvenance,
+    required bool isSocialOrScreenCapture,
+  }) {
+    // Camera pointed at another phone/laptop: trust the model verdict.
+    if (isCapturingAnotherScreen) return false;
+    // Direct hardware camera capture (user rule: real faces stay AUTHENTIC).
+    if (isLiveCamera) return true;
+    // Embedded A.I. generator metadata is never demoted.
+    if (hasAiGeneratorProvenance) return false;
+    if (isCameraOriginal) return true;
+    // Social-app / screenshot / screen-recording safeguard, but a strong A.I.
+    // face signal must stay MANIPULATED.
+    if (isSocialOrScreenCapture) {
+      return fakeProbability < strongAiOverrideThreshold;
+    }
+    return false;
+  }
+
+  /// Combines the 16-frame video model probability with per-keyframe spatial
+  /// face-model probabilities (`deepguard_image_model.tflite`) so StyleGAN /
+  /// synthetic-face videos are not missed by the weaker temporal branch.
+  ///
+  /// Rule (strict binary 0.50 threshold):
+  /// - Promotes to `MANIPULATED` if the video model already reports `>= 0.50`,
+  ///   OR if a majority of checked face keyframes report `>= 0.50`,
+  ///   OR if any single face keyframe reports strong synthetic probability
+  ///   `>= 0.78`.
+  static ({
+    bool isFake,
+    bool strongSpatialFake,
+    double effectiveFakeProbability,
+  }) evaluateVideoWithSpatialFaceCheck({
+    required double videoFakeProbability,
+    required List<double> spatialKeyframeFakeProbs,
+    double threshold = 0.50,
+    double strongSingleFrameThreshold = strongAiOverrideThreshold,
+  }) {
+    final vProb = videoFakeProbability.clamp(0.0, 1.0);
+    if (spatialKeyframeFakeProbs.isEmpty) {
+      return (
+        isFake: vProb >= threshold,
+        strongSpatialFake: false,
+        effectiveFakeProbability: vProb,
+      );
+    }
+
+    final fakeVotes =
+        spatialKeyframeFakeProbs.where((p) => p >= threshold).length;
+    final maxSpatial = spatialKeyframeFakeProbs
+        .map((p) => p.clamp(0.0, 1.0))
+        .reduce((a, b) => a > b ? a : b);
+    final majorityFake = fakeVotes * 2 > spatialKeyframeFakeProbs.length;
+    final strongSingleFake = maxSpatial >= strongSingleFrameThreshold;
+    final strongSpatialFake = majorityFake || strongSingleFake;
+
+    final isFake = vProb >= threshold || strongSpatialFake;
+    final effectiveProb = strongSpatialFake
+        ? (maxSpatial > vProb ? maxSpatial : vProb)
+        : vProb;
+
+    return (
+      isFake: isFake,
+      strongSpatialFake: strongSpatialFake,
+      effectiveFakeProbability: effectiveProb.clamp(0.0, 1.0),
     );
   }
 

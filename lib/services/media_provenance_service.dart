@@ -222,6 +222,88 @@ class MediaProvenanceService {
     return headerPart;
   }
 
+  /// Returns true when [headBytes] begins with an ISO Base Media File Format
+  /// (`ftyp`, `moov`, `mdat`, `free`, `wide`, `skip`) container box.
+  bool _isIsoBmff(List<int> headBytes) {
+    if (headBytes.length < 12) return false;
+    final boxType = latin1.decode(headBytes.sublist(4, 8), allowInvalid: true);
+    return boxType == 'ftyp' ||
+        boxType == 'moov' ||
+        boxType == 'mdat' ||
+        boxType == 'free' ||
+        boxType == 'wide' ||
+        boxType == 'skip';
+  }
+
+  /// Walks top-level ISO BMFF (MP4/MOV/M4V/3GP) boxes and collects bytes from
+  /// metadata-bearing boxes (`ftyp`, `moov`, `meta`, `uuid`, `udta`, etc.) while
+  /// completely skipping `mdat` media payloads so compressed video/audio bytes
+  /// can never false-match camera hardware makes or generator keywords.
+  Future<String?> _readIsoBmffMetadata(File file, int length) async {
+    const maxMetaBytes = 1048576; // 1 MB cap across non-mdat boxes
+    RandomAccessFile? raf;
+    try {
+      raf = await file.open(mode: FileMode.read);
+      final out = StringBuffer();
+      var collected = 0;
+      var offset = 0;
+      var boxCount = 0;
+
+      while (offset + 8 <= length && boxCount < 128 && collected < maxMetaBytes) {
+        await raf.setPosition(offset);
+        final hdr = await raf.read(8);
+        if (hdr.length < 8) break;
+
+        var boxSize = (hdr[0] << 24) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3];
+        final boxType = latin1.decode(hdr.sublist(4, 8), allowInvalid: true);
+        var headerLen = 8;
+
+        if (boxSize == 1) {
+          if (offset + 16 > length) break;
+          final ext = await raf.read(8);
+          if (ext.length < 8) break;
+          boxSize = (ext[0] << 56) |
+              (ext[1] << 48) |
+              (ext[2] << 40) |
+              (ext[3] << 32) |
+              (ext[4] << 24) |
+              (ext[5] << 16) |
+              (ext[6] << 8) |
+              ext[7];
+          headerLen = 16;
+        } else if (boxSize == 0) {
+          boxSize = length - offset;
+        }
+
+        if (boxSize < headerLen || offset + boxSize > length) {
+          return null;
+        }
+
+        if (boxType != 'mdat' && boxType != 'free' && boxType != 'skip') {
+          final payloadLen = boxSize - headerLen;
+          final toRead = payloadLen > (maxMetaBytes - collected)
+              ? (maxMetaBytes - collected)
+              : payloadLen;
+          if (toRead > 0) {
+            final payload = await raf.read(toRead);
+            if (out.isNotEmpty) out.write(' ');
+            out.write(latin1.decode(payload, allowInvalid: true));
+            collected += payload.length;
+          }
+        }
+
+        offset += boxSize;
+        boxCount++;
+      }
+
+      return out.toString();
+    } catch (_) {
+      return null;
+    } finally {
+      await raf?.close();
+    }
+  }
+
   /// Inspects [filePath] and extracts digital provenance evidence.
   Future<ProvenanceReport> analyzeFile(String filePath) async {
     final file = File(filePath);
@@ -240,18 +322,42 @@ class MediaProvenanceService {
       final headEnd = length > window ? window : length;
       final headBytes =
           await file.openRead(0, headEnd).expand((b) => b).toList();
-      final rawHead = _stripJpegScanData(headBytes);
 
-      final bool readTail = length > headEnd + window;
-      final rawTail = readTail
-          ? latin1.decode(
-              await file
-                  .openRead(length - window, length)
-                  .expand((b) => b)
-                  .toList(),
-              allowInvalid: true,
-            )
-          : '';
+      String rawHead;
+      String rawTail;
+      if (_isIsoBmff(headBytes)) {
+        final isoMeta = await _readIsoBmffMetadata(file, length);
+        if (isoMeta != null) {
+          rawHead = isoMeta;
+          rawTail = '';
+        } else {
+          rawHead = latin1.decode(headBytes, allowInvalid: true);
+          final bool readTailFallback = length > headEnd + window;
+          rawTail = readTailFallback
+              ? latin1.decode(
+                  await file
+                      .openRead(length - window, length)
+                      .expand((b) => b)
+                      .toList(),
+                  allowInvalid: true,
+                )
+              : '';
+        }
+      } else {
+        rawHead = _stripJpegScanData(headBytes);
+        final bool readTailWindow = length > headEnd + window;
+        rawTail = readTailWindow
+            ? latin1.decode(
+                await file
+                    .openRead(length - window, length)
+                    .expand((b) => b)
+                    .toList(),
+                allowInvalid: true,
+              )
+            : '';
+      }
+
+      final bool readTail = rawTail.isNotEmpty;
 
       // Convert to latin1 string so byte patterns can be searched reliably.
       // Prompt slicing reads from this concatenated view (head first, exactly

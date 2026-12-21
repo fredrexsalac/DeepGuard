@@ -14,6 +14,7 @@ import 'package:deepfake_flutter_app/models/prediction_result.dart';
 import 'package:deepfake_flutter_app/screens/about_screen.dart';
 import 'package:deepfake_flutter_app/screens/result_screen.dart';
 import 'package:deepfake_flutter_app/services/ai_service.dart';
+import 'package:deepfake_flutter_app/services/media_provenance_service.dart';
 import 'package:deepfake_flutter_app/services/video_frame_extractor_service.dart';
 import 'package:deepfake_flutter_app/theme/app_theme.dart';
 import 'package:deepfake_flutter_app/widgets/upload_confirmation_sheet.dart';
@@ -448,6 +449,105 @@ void main() {
         topK: 3,
       );
       expect(top, [6, 2, 4]);
+    });
+
+    test('evaluateVideoWithSpatialFaceCheck catches StyleGAN videos missed by weak temporal branch', () {
+      // Case 1: Video model says AUTHENTIC (0.42), majority of face keyframes say A.I.
+      final majorityHit = AIService.evaluateVideoWithSpatialFaceCheck(
+        videoFakeProbability: 0.42,
+        spatialKeyframeFakeProbs: const [0.64, 0.71, 0.38],
+      );
+      expect(majorityHit.isFake, isTrue);
+      expect(majorityHit.strongSpatialFake, isTrue);
+      expect(majorityHit.effectiveFakeProbability, closeTo(0.71, 1e-6));
+
+      // Case 2: Video model says AUTHENTIC (0.39), one strong synthetic face keyframe (>= 0.78)
+      final strongSingle = AIService.evaluateVideoWithSpatialFaceCheck(
+        videoFakeProbability: 0.39,
+        spatialKeyframeFakeProbs: const [0.91, 0.30, 0.41],
+      );
+      expect(strongSingle.isFake, isTrue);
+      expect(strongSingle.strongSpatialFake, isTrue);
+      expect(strongSingle.effectiveFakeProbability, closeTo(0.91, 1e-6));
+
+      // Case 3: Real video with single borderline blur frame stays AUTHENTIC
+      final realWithOneNoise = AIService.evaluateVideoWithSpatialFaceCheck(
+        videoFakeProbability: 0.22,
+        spatialKeyframeFakeProbs: const [0.55, 0.15, 0.18],
+      );
+      expect(realWithOneNoise.isFake, isFalse);
+      expect(realWithOneNoise.strongSpatialFake, isFalse);
+
+      // Case 4: Video model already flags MANIPULATED
+      final temporalFake = AIService.evaluateVideoWithSpatialFaceCheck(
+        videoFakeProbability: 0.76,
+        spatialKeyframeFakeProbs: const [0.20, 0.30, 0.25],
+      );
+      expect(temporalFake.isFake, isTrue);
+      expect(temporalFake.strongSpatialFake, isFalse);
+      expect(temporalFake.effectiveFakeProbability, closeTo(0.76, 1e-6));
+    });
+
+    test('shouldDemoteAiToReal keeps strong A.I. faces MANIPULATED on social/screen-recording files', () {
+      bool demote({
+        required double p,
+        bool live = false,
+        bool camOrig = false,
+        bool screen = false,
+        bool aiMeta = false,
+        bool social = false,
+      }) =>
+          AIService.shouldDemoteAiToReal(
+            fakeProbability: p,
+            isLiveCamera: live,
+            isCameraOriginal: camOrig,
+            isCapturingAnotherScreen: screen,
+            hasAiGeneratorProvenance: aiMeta,
+            isSocialOrScreenCapture: social,
+          );
+
+      // Screen recording / TikTok / screenshot of an obvious A.I. face: stays fake
+      expect(demote(p: 0.92, social: true), isFalse);
+      expect(demote(p: 0.76, social: true), isFalse);
+      // Borderline livestream filter false-positive is still protected
+      expect(demote(p: 0.62, social: true), isTrue);
+      // Direct hardware-camera selfie stays AUTHENTIC even at high scores
+      expect(demote(p: 0.94, live: true), isTrue);
+      // Camera pointed at another phone/laptop: trust the model
+      expect(demote(p: 0.94, live: true, screen: true), isFalse);
+      // Embedded A.I. generator metadata is never demoted
+      expect(demote(p: 0.60, social: true, aiMeta: true), isFalse);
+    });
+
+    test('MediaProvenanceService skips MP4 mdat payload so random bytes cannot fake camera tags', () async {
+      List<int> box(String type, List<int> payload) {
+        final size = 8 + payload.length;
+        return [
+          (size >> 24) & 0xFF,
+          (size >> 16) & 0xFF,
+          (size >> 8) & 0xFF,
+          size & 0xFF,
+          ...ascii.encode(type),
+          ...payload,
+        ];
+      }
+
+      final ftyp = box('ftyp', ascii.encode('isom\x00\x00\x02\x00isom'));
+      final mdat = box('mdat', ascii.encode('... sony oppo vivo asus ...'));
+      final moov = box('moov', ascii.encode('udta\x00\x00\x00\x00Lavf60.16.100'));
+
+      final fakeMp4 = File('${tempDir.path}/stylegan_sample.mp4');
+      await fakeMp4.writeAsBytes([...ftyp, ...mdat, ...moov], flush: true);
+
+      final report = await MediaProvenanceService().analyzeFile(fakeMp4.path);
+      expect(report.isCameraOriginal, isFalse);
+
+      // Verify moov metadata IS still read when genuinely present
+      final camMoov = box('moov', ascii.encode('udta sony camera'));
+      final camMp4 = File('${tempDir.path}/camera_sample.mp4');
+      await camMp4.writeAsBytes([...ftyp, ...mdat, ...camMoov], flush: true);
+      final camReport = await MediaProvenanceService().analyzeFile(camMp4.path);
+      expect(camReport.isCameraOriginal, isTrue);
     });
   });
 }
