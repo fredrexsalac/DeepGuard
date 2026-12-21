@@ -723,6 +723,16 @@ class AIService {
         );
       }
       final detectedVideoFace = probe.firstFace;
+      if (detectedVideoFace != null) {
+        await _emit(
+          onProgress,
+          4,
+          videoStages,
+          detectedFaceRect: detectedVideoFace,
+          frameWidth: repFrame.width,
+          frameHeight: repFrame.height,
+        );
+      }
       final prepared = prepareFaceFocusedVideoSequence(
         rawFrames,
         probe.faceRects,

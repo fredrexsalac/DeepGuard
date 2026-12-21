@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
+import 'package:video_player/video_player.dart';
 import 'package:video_thumbnail/video_thumbnail.dart';
 
 import '../models/analysis_framing.dart';
@@ -373,6 +374,8 @@ class _MediaScanPreviewState extends State<MediaScanPreview>
 
   late final AnimationController _scan;
   Uint8List? _thumb;
+  VideoPlayerController? _videoCtrl;
+  bool _videoReady = false;
 
   @override
   void initState() {
@@ -381,7 +384,10 @@ class _MediaScanPreviewState extends State<MediaScanPreview>
       vsync: this,
       duration: const Duration(milliseconds: 2200),
     )..repeat(reverse: true);
-    if (widget.isVideo) _loadThumb();
+    if (widget.isVideo) {
+      _loadThumb();
+      _initVideo();
+    }
   }
 
   @override
@@ -394,6 +400,7 @@ class _MediaScanPreviewState extends State<MediaScanPreview>
   void didUpdateWidget(covariant MediaScanPreview oldWidget) {
     super.didUpdateWidget(oldWidget);
     _syncAnimation();
+    _syncVideoPlayback();
   }
 
   void _syncAnimation() {
@@ -402,6 +409,41 @@ class _MediaScanPreviewState extends State<MediaScanPreview>
       _scan.stop();
     } else if (!reduce && !_scan.isAnimating) {
       _scan.repeat(reverse: true);
+    }
+  }
+
+  Future<void> _initVideo() async {
+    try {
+      final file = File(widget.filePath);
+      if (!await file.exists()) return;
+      final ctrl = VideoPlayerController.file(file);
+      _videoCtrl = ctrl;
+      await ctrl.initialize();
+      await ctrl.setLooping(true);
+      await ctrl.setVolume(0);
+      if (!mounted) {
+        await ctrl.dispose();
+        return;
+      }
+      setState(() => _videoReady = true);
+      _syncVideoPlayback();
+    } catch (_) {
+      // Safe fallback to static thumbnail in headless/unsupported environments
+    }
+  }
+
+  void _syncVideoPlayback() {
+    final ctrl = _videoCtrl;
+    if (!_videoReady || ctrl == null || !ctrl.value.isInitialized) return;
+    if (widget.isCompleted) {
+      if (ctrl.value.isPlaying) {
+        ctrl.pause();
+      }
+      return;
+    }
+    // Auto-play the video as soon as a face bounding box is detected.
+    if (widget.detectedFaceRect != null && !ctrl.value.isPlaying) {
+      ctrl.play();
     }
   }
 
@@ -423,6 +465,7 @@ class _MediaScanPreviewState extends State<MediaScanPreview>
 
   @override
   void dispose() {
+    _videoCtrl?.dispose();
     _scan.dispose();
     super.dispose();
   }
@@ -463,6 +506,19 @@ class _MediaScanPreviewState extends State<MediaScanPreview>
                         errorBuilder: (_, __, ___) => _placeholderTile(
                           Icons.image_outlined,
                           'Analyzing image…',
+                        ),
+                      )
+                    else if (_videoReady &&
+                        _videoCtrl != null &&
+                        _videoCtrl!.value.isInitialized &&
+                        _videoCtrl!.value.size.width > 0 &&
+                        _videoCtrl!.value.size.height > 0)
+                      FittedBox(
+                        fit: BoxFit.contain,
+                        child: SizedBox(
+                          width: _videoCtrl!.value.size.width,
+                          height: _videoCtrl!.value.size.height,
+                          child: VideoPlayer(_videoCtrl!),
                         ),
                       )
                     else if (_thumb != null)
