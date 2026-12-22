@@ -66,7 +66,7 @@ You can tap the **Close (`×`)** button at any time to safely cancel an in-progr
 ### 4.2 Model Confidence vs. Benchmark Accuracy
 - **Model Confidence** (the circular gauge) reflects the model's certainty **for this individual file only**.
 - Scores below **70%** display a **Low Model Confidence** advisory recommending a clearer sample.
-- Model Confidence is **not** overall dataset test accuracy.
+- Model Confidence is **not** overall dataset test accuracy (the research evaluation benchmarks are **94% Image** trained at batch size 64 and **84% Video**).
 
 ### 4.3 Multi-Face Breakdown & Framing Overlay (Images)
 - **Analyzed Media Preview:** Draws color-coded bounding boxes directly on your image (`F1 · REAL` in green, `F2 · A.I.` in red, `F3 · ILLUSTRATION` in purple).

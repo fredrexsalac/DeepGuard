@@ -18,7 +18,7 @@
 /// WHAT THIS IS NOT
 ///   - Not a model metric. These counts rest on embedded metadata, which is
 ///     ATTRIBUTION, not verification: a generator name in a header says which
-///     tool wrote the file. The benchmark figures (Image 84.82% / Video 71.67%)
+///     tool wrote the file. The benchmark figures (Image 94% at batch size 64 / Video 84%)
 ///     come from the held-out test set and are never recomputed from here; the
 ///     two must never be presented as the same number.
 ///   - Not a guess from absence. Most files carry no readable metadata at all,

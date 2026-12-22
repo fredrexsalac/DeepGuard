@@ -350,14 +350,43 @@ class LivestreamScreenshotDetector {
 
       if (tested < 16) continue;
       final dominant = math.max(posJump, negJump) / tested;
-      if (dominant >= 0.65) {
+      if (dominant < 0.55) continue;
+
+      // Confirm at least one side of the candidate divider is an actual flat
+      // digital UI bar (constant gray/white strip) rather than a textured room
+      // shelf, ceiling border, or wall trim behind a selfie.
+      var flatAbove = 0;
+      var flatBelow = 0;
+      var prevA = -1;
+      var prevB = -1;
+      var rowPairs = 0;
+      for (var x = 0; x < w; x += stepX) {
+        if (inFaceY && x >= exLeft && x < exRight) {
+          prevA = -1;
+          prevB = -1;
+          continue;
+        }
+        final lA = _luma(image.getPixel(x, y - 2));
+        final lB = _luma(image.getPixel(x, y + 2));
+        if (prevA >= 0) {
+          rowPairs++;
+          if ((lA - prevA).abs() <= 4) flatAbove++;
+          if ((lB - prevB).abs() <= 4) flatBelow++;
+        }
+        prevA = lA;
+        prevB = lB;
+      }
+      final maxFlatRatio = rowPairs == 0
+          ? 0.0
+          : math.max(flatAbove, flatBelow) / rowPairs;
+      if (maxFlatRatio < 0.72) continue;
+
+      if (dominant >= 0.80 && maxFlatRatio >= 0.82) {
         return true;
       }
-      if (dominant >= 0.52) {
-        if (dividerRows.isEmpty || (y - dividerRows.last) >= 10) {
-          dividerRows.add(y);
-          if (dividerRows.length >= 2) return true;
-        }
+      if (dividerRows.isEmpty || (y - dividerRows.last) >= 10) {
+        dividerRows.add(y);
+        if (dividerRows.length >= 2) return true;
       }
     }
 
@@ -404,7 +433,7 @@ class LivestreamScreenshotDetector {
 
             final d1 = _luma(p1) - _luma(p0);
             final d2 = _luma(p2) - _luma(p1);
-            if (d1 * d2 < 0 && d1.abs() >= 6 && d2.abs() >= 6) {
+            if (d1 * d2 < 0 && d1.abs() >= 9 && d2.abs() >= 9) {
               lumaReversals++;
             }
 
@@ -413,7 +442,7 @@ class LivestreamScreenshotDetector {
             final rb2 = p2.r.toInt() - p2.b.toInt();
             final cd1 = rb1 - rb0;
             final cd2 = rb2 - rb1;
-            if (cd1 * cd2 < 0 && cd1.abs() >= 7 && cd2.abs() >= 7) {
+            if (cd1 * cd2 < 0 && cd1.abs() >= 10 && cd2.abs() >= 10) {
               chromaReversals++;
             }
             samples++;
@@ -421,14 +450,14 @@ class LivestreamScreenshotDetector {
         }
 
         if (samples > 0 &&
-            (lumaReversals / samples) >= 0.22 &&
-            (chromaReversals / samples) >= 0.16) {
+            (lumaReversals / samples) >= 0.25 &&
+            (chromaReversals / samples) >= 0.20) {
           moireBlocks++;
         }
       }
     }
 
-    return smoothBlocks >= 4 && (moireBlocks / smoothBlocks) >= 0.25;
+    return smoothBlocks >= 4 && (moireBlocks / smoothBlocks) >= 0.35;
   }
 
   static double _meanLumaRect(

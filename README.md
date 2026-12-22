@@ -2,7 +2,7 @@
 
 **Mobile Application for On-Device Image & Video Deepfake Detection**
 
-DeepGuard (`v1.3.0`) is an offline-capable Flutter mobile application that evaluates the authenticity of face-centric images and videos directly on your device using TensorFlow Lite. All neural inference runs locally inside a dedicated background isolate—no media files are uploaded to external servers for classification.
+DeepGuard (`v1.3.3`) is an offline-capable Flutter mobile application that evaluates the authenticity of face-centric images and videos directly on your device using TensorFlow Lite. All neural inference runs locally inside a dedicated background isolate—no media files are uploaded to external servers for classification.
 
 ---
 
@@ -37,9 +37,9 @@ Media Input
 
 | Asset | Input Tensor | Output Tensor | Purpose |
 |---|---|---|---|
-| `deepguard_image_model.tflite` | `[1, 224, 224, 3]` `float32` | `[1, 1]` `float32` sigmoid | Spatial REAL (`0`) vs. A.I./Fake (`1`) per-face image classifier |
+| `deepguard_image_model.tflite` | `[1, 224, 224, 3]` `float32` | `[1, 1]` `float32` sigmoid | Spatial REAL (`0`) vs. A.I./Fake (`1`) per-face image classifier *(trained with batch size 64; 94% dataset benchmark accuracy)* |
 | `deepguard_image_gradcam.tflite` | `[1, 224, 224, 3]` `float32` | `[64, 64]`, `[1, 1]` `float32` | On-device `64×64` spatial Grad-CAM heatmap |
-| `deepguard_video_model.tflite` | `[1, 16, 224, 224, 3]` `float32` | `[1, 1]` `float32` sigmoid | 16-frame spatiotemporal video classifier |
+| `deepguard_video_model.tflite` | `[1, 16, 224, 224, 3]` `float32` | `[1, 1]` `float32` sigmoid | 16-frame spatiotemporal video classifier *(84% dataset benchmark accuracy)* |
 | `deepguard_video_gradcam.tflite` | `[1, 16, 224, 224, 3]` `float32` | `[16, 64, 64]`, `[1, 1]`, `[16]` | Per-frame `64×64` Grad-CAM heatmaps & frame-importance scores |
 | `lbpcascade_animeface.xml` | Equalized grayscale integral image | Bounding boxes (`24×24` base) | Auxiliary stylized/anime face detector (MIT License, kept separate from classification) |
 

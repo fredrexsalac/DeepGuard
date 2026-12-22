@@ -2,6 +2,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:deepfake_flutter_app/models/analysis_framing.dart';
+import 'package:deepfake_flutter_app/models/deepguard_detection_result.dart';
+import 'package:deepfake_flutter_app/services/ai_service.dart';
 import 'package:deepfake_flutter_app/services/livestream_screenshot_detector.dart';
 import 'package:deepfake_flutter_app/services/media_provenance_service.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -220,6 +222,32 @@ void main() {
         isFalse,
       );
     });
+
+    test('does not flag indoor selfie with textured wall/ceiling trim and camera ISO grain as another screen', () {
+      final image = img.Image(width: 240, height: 240);
+      for (var y = 0; y < 240; y++) {
+        for (var x = 0; x < 240; x++) {
+          final grain = ((x + y) % 2 == 0) ? 4 : -4;
+          if (y < 70) {
+            // Textured bedroom wall above a horizontal shelf/trim
+            final base = 175 + ((x * 3 + y) % 14) + grain;
+            image.setPixelRgb(x, y, base, base - 5, base - 10);
+          } else {
+            // Darker textured wall / sofa behind selfie with natural sensor noise
+            final base = 110 + ((x * 5 + y * 3) % 18) + grain;
+            image.setPixelRgb(x, y, base, base - 6, base - 12);
+          }
+        }
+      }
+
+      expect(
+        LivestreamScreenshotDetector.hasPhotographedDeviceScreen(
+          image,
+          faceRect: const BoxRect(75, 55, 90, 110),
+        ),
+        isFalse,
+      );
+    });
   });
 
   group('MediaProvenanceService in-file livestream/screenshot markers', () {
@@ -277,6 +305,93 @@ void main() {
       } finally {
         await dir.delete(recursive: true);
       }
+    });
+  });
+
+  group('Capture-method & social-media decision matrix', () {
+    test('separates direct camera selfie, camera-captured phone/laptop, and social posts cleanly', () {
+      // 1. Direct live camera selfie / filming another real person indoors -> AUTHENTIC
+      expect(
+        AIService.shouldDemoteAiToReal(
+          fakeProbability: 0.91,
+          isLiveCamera: true,
+          isCameraOriginal: false,
+          isCapturingAnotherScreen: false,
+          hasAiGeneratorProvenance: false,
+          isSocialOrScreenCapture: false,
+        ),
+        isTrue,
+      );
+
+      // 2. Gallery photo taken by physical camera (EXIF Samsung/Infinix) of real person -> AUTHENTIC
+      expect(
+        AIService.shouldDemoteAiToReal(
+          fakeProbability: 0.88,
+          isLiveCamera: false,
+          isCameraOriginal: true,
+          isCapturingAnotherScreen: false,
+          hasAiGeneratorProvenance: false,
+          isSocialOrScreenCapture: false,
+        ),
+        isTrue,
+      );
+
+      // 3. Hardware camera pointed at another phone/laptop playing A.I. content -> MANIPULATED
+      expect(
+        AIService.shouldDemoteAiToReal(
+          fakeProbability: 0.68,
+          isLiveCamera: true,
+          isCameraOriginal: false,
+          isCapturingAnotherScreen: true,
+          hasAiGeneratorProvenance: false,
+          isSocialOrScreenCapture: true,
+        ),
+        isFalse,
+      );
+
+      // 4. Hardware camera pointed at another phone showing a REAL social-media photo ->
+      // model runs unfiltered (0.28 < 0.45 -> AUTHENTIC)
+      const screenThresholds = DecisionThresholds(realBelow: 0.45, aiAtOrAbove: 0.45);
+      expect(screenThresholds.verdictFor(0.28), FaceVerdict.real);
+      expect(screenThresholds.verdictFor(0.68), FaceVerdict.ai);
+
+      // 5. Social media post / TikTok livestream screenshot of real streamer (0.62 filter noise)
+      // vs strong A.I. social media post / A.I. Ad (0.91)
+      expect(
+        AIService.shouldDemoteAiToReal(
+          fakeProbability: 0.62,
+          isLiveCamera: false,
+          isCameraOriginal: false,
+          isCapturingAnotherScreen: false,
+          hasAiGeneratorProvenance: false,
+          isSocialOrScreenCapture: true,
+        ),
+        isTrue, // stays AUTHENTIC
+      );
+      expect(
+        AIService.shouldDemoteAiToReal(
+          fakeProbability: 0.91,
+          isLiveCamera: false,
+          isCameraOriginal: false,
+          isCapturingAnotherScreen: false,
+          hasAiGeneratorProvenance: false,
+          isSocialOrScreenCapture: true,
+        ),
+        isFalse, // strong A.I. social post stays MANIPULATED
+      );
+
+      // 6. Clean downloaded/social photo with embedded A.I. metadata -> never demoted
+      expect(
+        AIService.shouldDemoteAiToReal(
+          fakeProbability: 0.55,
+          isLiveCamera: false,
+          isCameraOriginal: false,
+          isCapturingAnotherScreen: false,
+          hasAiGeneratorProvenance: true,
+          isSocialOrScreenCapture: true,
+        ),
+        isFalse,
+      );
     });
   });
 }

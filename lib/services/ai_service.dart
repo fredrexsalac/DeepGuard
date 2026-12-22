@@ -364,11 +364,10 @@ class AIService {
             faceRect: primaryBox,
           );
       final isCapturingAnotherScreen = isPhysicalCameraCapture &&
-          (LivestreamScreenshotDetector.hasPhotographedDeviceScreen(
-                decoded,
-                faceRect: primaryBox,
-              ) ||
-              hasScreenUiOverlay);
+          LivestreamScreenshotDetector.hasPhotographedDeviceScreen(
+            decoded,
+            faceRect: primaryBox,
+          );
       final hasLivestreamOrScreenUi = !isPhysicalCameraCapture &&
           !provenance.isAiGenerated &&
           hasScreenUiOverlay;
@@ -902,13 +901,12 @@ class AIService {
         ),
       );
       final isCapturingAnotherScreen = isPhysicalCameraCapture &&
-          (screenProbeFrames.any(
-                (f) => LivestreamScreenshotDetector.hasPhotographedDeviceScreen(
-                  f,
-                  faceRect: detectedVideoFace,
-                ),
-              ) ||
-              hasVideoScreenUiOverlay);
+          screenProbeFrames.any(
+            (f) => LivestreamScreenshotDetector.hasPhotographedDeviceScreen(
+              f,
+              faceRect: detectedVideoFace,
+            ),
+          );
 
       // Select top 3 distinct face-focused keyframes for Grad-CAM AND spatial
       // StyleGAN/deepfake cross-verification using the stronger image model.
