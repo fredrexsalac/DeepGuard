@@ -1,9 +1,11 @@
 import 'app_log.dart' as dev;
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:image/image.dart' as img;
+import 'package:video_player/video_player.dart';
 import 'package:video_thumbnail/video_thumbnail.dart';
 
 import 'deepguard_tflite_service.dart';
@@ -138,6 +140,12 @@ class VideoFrameExtractorService {
     FutureOr<void> Function()? onDecodingStarted,
     FutureOr<void> Function(int extractedCount, int totalFrames)?
         onFrameExtracted,
+    FutureOr<void> Function(
+      int index,
+      int totalFrames,
+      Uint8List? rawBytes,
+      img.Image? decodedFrame,
+    )? onFrameDecoded,
     FutureOr<void> Function()? onFilteringStarted,
   }) async {
     dev.log('[VideoFrameExtractor] Starting extraction: $videoPath',
@@ -154,17 +162,45 @@ class VideoFrameExtractorService {
     final timestamps = computeSampleTimestamps(durationMs, requiredFrames);
     dev.log('[VideoFrameExtractor] Timestamps: $timestamps', name: 'DeepGuard');
 
-    // Step 3 – extract raw JPEG bytes for each timestamp
-    final rawFrames = await _fetchFrameBytes(
-      videoPath,
-      timestamps,
-      onFrameExtracted: onFrameExtracted,
-    );
+    // Step 3 & 4 – extract raw JPEG bytes and decode each frame immediately
+    // so live face-bounding-box tracking can capture faces during extraction.
+    final decoded = <img.Image?>[];
+    final total = timestamps.length;
+    for (int i = 0; i < total; i++) {
+      Uint8List? bytes;
+      img.Image? frame;
+      try {
+        bytes = await VideoThumbnail.thumbnailData(
+          video: videoPath,
+          imageFormat: ImageFormat.JPEG,
+          maxWidth: _inferenceThumbSize,
+          maxHeight: _inferenceThumbSize,
+          timeMs: timestamps[i],
+          quality: 100,
+        );
+      } catch (e) {
+        dev.log('[VideoFrameExtractor] Frame $i at ${timestamps[i]}ms FAILED: $e',
+            name: 'DeepGuard');
+      }
+
+      if (bytes != null && bytes.isNotEmpty) {
+        try {
+          frame = img.decodeImage(bytes);
+        } catch (e) {
+          dev.log('[VideoFrameExtractor] Decode FAILED for frame $i: $e',
+              name: 'DeepGuard');
+        }
+      }
+
+      decoded.add(frame);
+      if (onFrameDecoded != null) {
+        await onFrameDecoded(i, total, bytes, frame);
+      }
+      await onFrameExtracted?.call(i + 1, total);
+    }
 
     await onFilteringStarted?.call();
 
-    // Step 4 – decode JPEG bytes → img.Image and filter out blank/outro cards
-    final decoded = _decodeFrames(rawFrames, timestamps);
     final validDecoded = decoded.whereType<img.Image>().toList(growable: false);
 
     if (validDecoded.isEmpty) {
@@ -217,11 +253,39 @@ class VideoFrameExtractorService {
   }
 
   Future<int> _estimateDurationMs(String videoPath) async {
+    // Prefer exact container duration from VideoPlayerController so Android's
+    // MediaMetadataRetriever past-EOF clamping cannot make a short clip look
+    // like a 5-minute video with 15 duplicate final frames.
+    VideoPlayerController? ctrl;
+    try {
+      ctrl = VideoPlayerController.file(File(videoPath));
+      await ctrl.initialize().timeout(const Duration(seconds: 3));
+      final containerMs = ctrl.value.duration.inMilliseconds;
+      if (containerMs > 0) {
+        dev.log(
+          '[VideoFrameExtractor] Container duration: ${containerMs}ms',
+          name: 'DeepGuard',
+        );
+        return containerMs.clamp(100, 600000);
+      }
+    } catch (_) {
+      // Fallback to frame probing when VideoPlayer platform channel is
+      // unavailable (e.g. unit tests) or fails on an unusual codec.
+    } finally {
+      try {
+        await ctrl?.dispose();
+      } catch (_) {}
+    }
+
+    final eofBytes = await _readProbeBytes(videoPath, 600000);
     int lowMs = 0;
     int? highMs;
 
     for (final probeMs in _durationProbes) {
-      final ok = await _canReadAt(videoPath, probeMs);
+      final bytes = await _readProbeBytes(videoPath, probeMs);
+      final ok = bytes != null &&
+          bytes.isNotEmpty &&
+          (eofBytes == null || !_bytesEqual(bytes, eofBytes));
       if (ok) {
         lowMs = probeMs;
       } else {
@@ -237,7 +301,11 @@ class VideoFrameExtractorService {
       var hi = highMs;
       for (var step = 0; step < 4; step++) {
         final mid = (lo + hi) ~/ 2;
-        if (await _canReadAt(videoPath, mid)) {
+        final bytes = await _readProbeBytes(videoPath, mid);
+        final ok = bytes != null &&
+            bytes.isNotEmpty &&
+            (eofBytes == null || !_bytesEqual(bytes, eofBytes));
+        if (ok) {
           lo = mid;
         } else {
           hi = mid;
@@ -255,6 +323,29 @@ class VideoFrameExtractorService {
     return lowMs.clamp(100, 600000);
   }
 
+  Future<Uint8List?> _readProbeBytes(String videoPath, int timeMs) async {
+    try {
+      return await VideoThumbnail.thumbnailData(
+        video: videoPath,
+        imageFormat: ImageFormat.JPEG,
+        maxWidth: 64,
+        timeMs: timeMs,
+        quality: 10,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static bool _bytesEqual(Uint8List a, Uint8List b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
   Future<bool> _canReadAt(String videoPath, int timeMs) async {
     try {
       final bytes = await VideoThumbnail.thumbnailData(
@@ -268,60 +359,6 @@ class VideoFrameExtractorService {
     } catch (_) {
       return false;
     }
-  }
-
-  Future<List<Uint8List?>> _fetchFrameBytes(
-    String videoPath,
-    List<int> timestamps, {
-    FutureOr<void> Function(int extractedCount, int totalFrames)?
-        onFrameExtracted,
-  }) async {
-    final results = <Uint8List?>[];
-    final total = timestamps.length;
-
-    for (int i = 0; i < total; i++) {
-      Uint8List? bytes;
-      try {
-        bytes = await VideoThumbnail.thumbnailData(
-          video: videoPath,
-          imageFormat: ImageFormat.JPEG,
-          maxWidth: _inferenceThumbSize,
-          maxHeight: _inferenceThumbSize,
-          timeMs: timestamps[i],
-          quality: 100,
-        );
-      } catch (e) {
-        dev.log('[VideoFrameExtractor] Frame $i at ${timestamps[i]}ms FAILED: $e',
-            name: 'DeepGuard');
-      }
-
-      results.add(bytes);
-      await onFrameExtracted?.call(i + 1, total);
-    }
-
-    return results;
-  }
-
-  List<img.Image?> _decodeFrames(
-      List<Uint8List?> rawFrames, List<int> timestamps) {
-    final decoded = <img.Image?>[];
-
-    for (int i = 0; i < rawFrames.length; i++) {
-      final bytes = rawFrames[i];
-      if (bytes == null || bytes.isEmpty) {
-        decoded.add(null);
-        continue;
-      }
-      try {
-        decoded.add(img.decodeImage(bytes));
-      } catch (e) {
-        dev.log('[VideoFrameExtractor] Decode FAILED for frame $i: $e',
-            name: 'DeepGuard');
-        decoded.add(null);
-      }
-    }
-
-    return decoded;
   }
 }
 

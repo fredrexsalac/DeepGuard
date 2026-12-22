@@ -478,6 +478,15 @@ void main() {
       expect(realWithOneNoise.isFake, isFalse);
       expect(realWithOneNoise.strongSpatialFake, isFalse);
 
+      // Case 3b: Mean spatial fake >= 0.50 across face keyframes catches AI video
+      final meanFake = AIService.evaluateVideoWithSpatialFaceCheck(
+        videoFakeProbability: 0.36,
+        spatialKeyframeFakeProbs: const [0.73, 0.45, 0.48],
+      );
+      expect(meanFake.isFake, isTrue);
+      expect(meanFake.strongSpatialFake, isTrue);
+      expect(meanFake.effectiveFakeProbability, closeTo(0.73, 1e-6));
+
       // Case 4: Video model already flags MANIPULATED
       final temporalFake = AIService.evaluateVideoWithSpatialFaceCheck(
         videoFakeProbability: 0.76,

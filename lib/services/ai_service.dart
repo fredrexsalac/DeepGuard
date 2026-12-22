@@ -2,6 +2,7 @@ import 'app_log.dart' as dev;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:image/image.dart' as img;
@@ -678,20 +679,98 @@ class AIService {
         name: 'DeepGuard',
       );
 
-      // Stages 1, 2, 3: Decoding video, Extracting frames (1..16), Filtering unsuitable frames
-      final rawFrames = await _extractor.extractFrames(
-        filePath,
-        onDecodingStarted: () => _emit(onProgress, 1, videoStages),
-        onFrameExtracted: (extracted, total) => _emit(
-          onProgress,
-          2,
-          videoStages,
-          customDetail: 'Extracted frame $extracted of $total…',
-          completedUnits: extracted,
-          totalUnits: total,
-        ),
-        onFilteringStarted: () => _emit(onProgress, 3, videoStages),
-      );
+      // Stages 1, 2, 3: Decoding video, Extracting frames (1..16) with live
+      // face bounding-box capture, Filtering unsuitable frames
+      final streamingFaceByFrame = Map<img.Image, BoxRect>.identity();
+      BoxRect? streamingFirstFace;
+      BoxRect? streamingLatestFace;
+      int? streamingLatestW;
+      int? streamingLatestH;
+      FaceDetector? liveDetector;
+      Directory? liveTmpDir;
+      var liveDetectorRan = false;
+      if (Platform.isAndroid || Platform.isIOS) {
+        try {
+          liveTmpDir = await getTemporaryDirectory();
+          liveDetector = FaceDetector(
+            options: FaceDetectorOptions(
+              performanceMode: FaceDetectorMode.accurate,
+              minFaceSize: 0.03,
+              enableTracking: false,
+            ),
+          );
+          liveDetectorRan = true;
+        } catch (_) {
+          liveDetector = null;
+        }
+      }
+
+      late final List<img.Image> rawFrames;
+      try {
+        rawFrames = await _extractor.extractFrames(
+          filePath,
+          onDecodingStarted: () => _emit(onProgress, 1, videoStages),
+          onFrameDecoded: (idx, total, jpegBytes, frame) async {
+            if (liveDetector == null ||
+                liveTmpDir == null ||
+                frame == null ||
+                VideoFrameExtractorService.isOutroOrBlankFrame(frame)) {
+              return;
+            }
+            final box = await _detectLargestFaceOnFrame(
+              liveDetector,
+              liveTmpDir,
+              frame,
+              jpegBytes: jpegBytes,
+              tag: 'stream_$idx',
+            );
+            if (box != null && box.isValid) {
+              streamingFaceByFrame[frame] = box;
+              streamingFirstFace ??= box;
+              streamingLatestFace = box;
+              streamingLatestW = frame.width;
+              streamingLatestH = frame.height;
+              await _emit(
+                onProgress,
+                2,
+                videoStages,
+                customDetail:
+                    'Extracted frame ${idx + 1} of $total (face spotted)…',
+                completedUnits: idx + 1,
+                totalUnits: total,
+                detectedFaceRect: box,
+                frameWidth: frame.width,
+                frameHeight: frame.height,
+              );
+            }
+          },
+          onFrameExtracted: (extracted, total) async {
+            await _emit(
+              onProgress,
+              2,
+              videoStages,
+              customDetail: 'Extracted frame $extracted of $total…',
+              completedUnits: extracted,
+              totalUnits: total,
+              detectedFaceRect: streamingLatestFace,
+              frameWidth: streamingLatestW,
+              frameHeight: streamingLatestH,
+            );
+          },
+          onFilteringStarted: () => _emit(
+            onProgress,
+            3,
+            videoStages,
+            detectedFaceRect: streamingLatestFace ?? streamingFirstFace,
+            frameWidth: streamingLatestW,
+            frameHeight: streamingLatestH,
+          ),
+        );
+      } finally {
+        try {
+          await liveDetector?.close();
+        } catch (_) {}
+      }
 
       dev.log(
         '[AIService][VIDEO] extracted: ${rawFrames.length} frames  '
@@ -700,17 +779,31 @@ class AIService {
         name: 'DeepGuard',
       );
 
-      // Stage 4: Detecting human faces across extracted frames, dropping
+      // Stage 4: Detecting human faces across extracted frames (reusing any
+      // live face boxes already captured during Stage 2 extraction), dropping
       // non-face / social-media outro cards, and focusing frames on the face.
       final repFrame = rawFrames.first;
       await _emit(
         onProgress,
         4,
         videoStages,
-        frameWidth: repFrame.width,
-        frameHeight: repFrame.height,
+        detectedFaceRect: streamingFirstFace ?? streamingLatestFace,
+        frameWidth: streamingLatestW ?? repFrame.width,
+        frameHeight: streamingLatestH ?? repFrame.height,
       );
-      final probe = await _detectFacesAcrossVideoFrames(rawFrames);
+      final probe = liveDetectorRan
+          ? (
+              ranDetector: true,
+              firstFace: streamingFirstFace ??
+                  streamingFaceByFrame[rawFrames.firstWhere(
+                    (f) => streamingFaceByFrame.containsKey(f),
+                    orElse: () => repFrame,
+                  )],
+              faceRects: rawFrames
+                  .map((f) => streamingFaceByFrame[f])
+                  .toList(growable: false),
+            )
+          : await _detectFacesAcrossVideoFrames(rawFrames);
       if ((Platform.isAndroid || Platform.isIOS) &&
           probe.ranDetector &&
           probe.firstFace == null) {
@@ -797,15 +890,23 @@ class AIService {
       final isLiveCamera = source == MediaSource.camera;
       final isPhysicalCameraCapture =
           isLiveCamera || provenance.isCameraOriginal;
-      final hasVideoScreenUiOverlay =
-          LivestreamScreenshotDetector.hasScreenCaptureOrUiOverlay(
-            fullScreenProbeFrame,
-            faceRect: detectedVideoFace,
-          );
+      final screenProbeFrames = <img.Image>[
+        fullScreenProbeFrame,
+        if (rawFrames.length > 2) rawFrames[rawFrames.length ~/ 2],
+        if (rawFrames.length > 1) rawFrames.last,
+      ];
+      final hasVideoScreenUiOverlay = screenProbeFrames.any(
+        (f) => LivestreamScreenshotDetector.hasScreenCaptureOrUiOverlay(
+          f,
+          faceRect: detectedVideoFace,
+        ),
+      );
       final isCapturingAnotherScreen = isPhysicalCameraCapture &&
-          (LivestreamScreenshotDetector.hasPhotographedDeviceScreen(
-                fullScreenProbeFrame,
-                faceRect: detectedVideoFace,
+          (screenProbeFrames.any(
+                (f) => LivestreamScreenshotDetector.hasPhotographedDeviceScreen(
+                  f,
+                  faceRect: detectedVideoFace,
+                ),
               ) ||
               hasVideoScreenUiOverlay);
 
@@ -829,9 +930,27 @@ class AIService {
                   : ((i * (frames.length - 1)) / 2).round(),
             );
 
+      final spatialCheckIndices = <int>[...topIndices];
+      final seenSpatialKeys = <int>{
+        for (final idx in topIndices)
+          (idx < prepared.sourceKeys.length) ? prepared.sourceKeys[idx] : idx,
+      };
+      for (var slot = 0; slot < frames.length && spatialCheckIndices.length < 5; slot++) {
+        final hasFaceSlot =
+            slot < prepared.hasFace.length && prepared.hasFace[slot];
+        final isOutroSlot =
+            slot < prepared.isOutro.length && prepared.isOutro[slot];
+        if (!hasFaceSlot || isOutroSlot) continue;
+        final key =
+            slot < prepared.sourceKeys.length ? prepared.sourceKeys[slot] : slot;
+        if (seenSpatialKeys.add(key)) {
+          spatialCheckIndices.add(slot);
+        }
+      }
+
       final spatialFaceProbs = <double>[];
       if (!isLiveCamera || isCapturingAnotherScreen) {
-        for (final idx in topIndices) {
+        for (final idx in spatialCheckIndices) {
           if (idx < 0 || idx >= frames.length) continue;
           try {
             final spatialRes = await _tflite.analyzeImage(
@@ -955,6 +1074,53 @@ class AIService {
     }
   }
 
+  Future<BoxRect?> _detectLargestFaceOnFrame(
+    FaceDetector detector,
+    Directory dir,
+    img.Image frame, {
+    Uint8List? jpegBytes,
+    required String tag,
+  }) async {
+    File? tmpFile;
+    try {
+      tmpFile = File(
+        '${dir.path}/dg_vface_${DateTime.now().microsecondsSinceEpoch}_$tag.jpg',
+      );
+      await tmpFile.writeAsBytes(
+        jpegBytes ?? img.encodeJpg(frame, quality: 90),
+      );
+      final faces = await detector.processImage(
+        InputImage.fromFilePath(tmpFile.path),
+      );
+      if (faces.isEmpty) return null;
+      Face best = faces.first;
+      var bestArea = best.boundingBox.width * best.boundingBox.height;
+      for (final f in faces.skip(1)) {
+        final area = f.boundingBox.width * f.boundingBox.height;
+        if (area > bestArea) {
+          best = f;
+          bestArea = area;
+        }
+      }
+      final b = best.boundingBox;
+      final box = BoxRect(
+        b.left.round().clamp(0, frame.width - 1),
+        b.top.round().clamp(0, frame.height - 1),
+        b.width.round().clamp(1, frame.width),
+        b.height.round().clamp(1, frame.height),
+      );
+      return box.isValid ? box : null;
+    } catch (_) {
+      return null;
+    } finally {
+      try {
+        if (tmpFile != null && await tmpFile.exists()) {
+          await tmpFile.delete();
+        }
+      } catch (_) {}
+    }
+  }
+
   /// Runs a single reused ML Kit [FaceDetector] across extracted video [frames]
   /// so we know which frames actually contain a human face (versus TikTok/CapCut
   /// graphic outros or cutaways) and can crop each kept frame onto the face.
@@ -989,45 +1155,15 @@ class AIService {
         if (VideoFrameExtractorService.isOutroOrBlankFrame(frame)) {
           continue;
         }
-        File? tmpFile;
-        try {
-          tmpFile = File(
-            '${dir.path}/dg_vface_${DateTime.now().microsecondsSinceEpoch}_$i.jpg',
-          );
-          await tmpFile.writeAsBytes(img.encodeJpg(frame, quality: 90));
-          final faces = await detector.processImage(
-            InputImage.fromFilePath(tmpFile.path),
-          );
-          if (faces.isNotEmpty) {
-            Face best = faces.first;
-            var bestArea = best.boundingBox.width * best.boundingBox.height;
-            for (final f in faces.skip(1)) {
-              final area = f.boundingBox.width * f.boundingBox.height;
-              if (area > bestArea) {
-                best = f;
-                bestArea = area;
-              }
-            }
-            final b = best.boundingBox;
-            final box = BoxRect(
-              b.left.round().clamp(0, frame.width - 1),
-              b.top.round().clamp(0, frame.height - 1),
-              b.width.round().clamp(1, frame.width),
-              b.height.round().clamp(1, frame.height),
-            );
-            if (box.isValid) {
-              rects[i] = box;
-              firstFace ??= box;
-            }
-          }
-        } catch (_) {
-          // Best-effort per frame
-        } finally {
-          try {
-            if (tmpFile != null && await tmpFile.exists()) {
-              await tmpFile.delete();
-            }
-          } catch (_) {}
+        final box = await _detectLargestFaceOnFrame(
+          detector,
+          dir,
+          frame,
+          tag: '$i',
+        );
+        if (box != null && box.isValid) {
+          rects[i] = box;
+          firstFace ??= box;
         }
       }
     } catch (_) {
@@ -1092,7 +1228,7 @@ class AIService {
         faceHeight: face.height,
         imageWidth: frame.width,
         imageHeight: frame.height,
-        margin: 1.75,
+        margin: FaceCropService.defaultMargin,
       );
       final focused =
           (crop != null && !crop.isIdentity(frame.width, frame.height))
@@ -1236,14 +1372,17 @@ class AIService {
       );
     }
 
-    final fakeVotes =
-        spatialKeyframeFakeProbs.where((p) => p >= threshold).length;
-    final maxSpatial = spatialKeyframeFakeProbs
+    final clampedProbs = spatialKeyframeFakeProbs
         .map((p) => p.clamp(0.0, 1.0))
-        .reduce((a, b) => a > b ? a : b);
-    final majorityFake = fakeVotes * 2 > spatialKeyframeFakeProbs.length;
+        .toList(growable: false);
+    final fakeVotes = clampedProbs.where((p) => p >= threshold).length;
+    final maxSpatial = clampedProbs.reduce((a, b) => a > b ? a : b);
+    final meanSpatial =
+        clampedProbs.reduce((a, b) => a + b) / clampedProbs.length;
+    final majorityFake = fakeVotes * 2 > clampedProbs.length;
     final strongSingleFake = maxSpatial >= strongSingleFrameThreshold;
-    final strongSpatialFake = majorityFake || strongSingleFake;
+    final strongSpatialFake =
+        majorityFake || meanSpatial >= threshold || strongSingleFake;
 
     final isFake = vProb >= threshold || strongSpatialFake;
     final effectiveProb = strongSpatialFake

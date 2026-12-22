@@ -441,8 +441,8 @@ class _MediaScanPreviewState extends State<MediaScanPreview>
       }
       return;
     }
-    // Auto-play the video as soon as a face bounding box is detected.
-    if (widget.detectedFaceRect != null && !ctrl.value.isPlaying) {
+    // Auto-play the video immediately as soon as analysis begins.
+    if (!ctrl.value.isPlaying) {
       ctrl.play();
     }
   }
