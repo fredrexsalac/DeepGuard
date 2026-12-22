@@ -557,6 +557,7 @@ class ResultScreen extends StatelessWidget {
                     filePath: filePath,
                     isHistory: isHistory,
                     isVideo: !_isImage,
+                    isManipulated: !_isAuthentic && !_isNonBinaryScene,
                     entryId: result.id,
                     snapshot: historyProvenance,
                   ),
@@ -1085,6 +1086,7 @@ class _ProvenanceSection extends StatefulWidget {
   final String filePath;
   final bool isHistory;
   final bool isVideo;
+  final bool isManipulated;
   final String? entryId;
   final ProvenanceSnapshot? snapshot;
 
@@ -1092,6 +1094,7 @@ class _ProvenanceSection extends StatefulWidget {
     required this.filePath,
     this.isHistory = false,
     this.isVideo = false,
+    this.isManipulated = false,
     this.entryId,
     this.snapshot,
   });
@@ -1520,6 +1523,32 @@ class _ProvenanceSectionState extends State<_ProvenanceSection> {
                   fontWeight: FontWeight.w700,
                 ),
               ),
+              const SizedBox(height: 6),
+              Text(
+                widget.isManipulated
+                    ? 'Category: MANIPULATED — ${report.category}'
+                    : 'Source Category: ${report.category}',
+                style: TextStyle(
+                  color: widget.isManipulated
+                      ? palette.errorText
+                      : palette.textSecondary,
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              if (widget.isManipulated) ...[
+                const SizedBox(height: 4),
+                Text(
+                  report.isAiGenerated
+                      ? 'Confirmed A.I. / synthetic content (${report.category} — ${report.sourceApp}).'
+                      : 'Visual A.I. or manipulation detected (${report.category}: ${report.sourceApp}).',
+                  style: TextStyle(
+                    color: palette.textSecondary,
+                    fontSize: 13,
+                    height: 1.4,
+                  ),
+                ),
+              ],
               const SizedBox(height: 8),
               if (report.isCameraOriginal) ...[
                 Text(

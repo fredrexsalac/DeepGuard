@@ -967,9 +967,28 @@ class AIService {
         }
       }
 
+      final faceAreaFraction = (detectedVideoFace != null &&
+              repFrame.width > 0 &&
+              repFrame.height > 0)
+          ? (detectedVideoFace.width * detectedVideoFace.height) /
+              (repFrame.width * repFrame.height)
+          : 0.0;
+      // Only exempt genuine small-PiP livestream webcam overlays (< 5% face
+      // area inside split-screen HUD/chat UI) where heavy upscaling & stream
+      // compression trick the 2D classifier. Main-subject videos (>= 5% face
+      // area) — including screen-recorded or TikTok A.I. Ads, A.I. Drama,
+      // and A.I. Politics — always run at full AI detection sensitivity.
+      final isSmallPipLivestream = hasVideoScreenUiOverlay &&
+          faceAreaFraction > 0 &&
+          faceAreaFraction < 0.05;
+      final isSocialOrLivestreamVideo = !isPhysicalCameraCapture &&
+          !provenance.isAiGenerated &&
+          isSmallPipLivestream;
+
       final spatialCheck = evaluateVideoWithSpatialFaceCheck(
         videoFakeProbability: tfliteResult.fakeProbability,
         spatialKeyframeFakeProbs: spatialFaceProbs,
+        suppressWeakVideoSpatialOverride: isSocialOrLivestreamVideo,
       );
 
       final promotedByProvenance = !isLiveCamera &&
@@ -980,15 +999,14 @@ class AIService {
           spatialFaceProbs.any((p) => p >= 0.50);
       final demotedLivestreamOrFilter = spatialCheck.isFake &&
           !spatialCheck.strongSpatialFake &&
-          !hasSpatialAgreement &&
+          (!hasSpatialAgreement || isSmallPipLivestream) &&
           shouldDemoteAiToReal(
             fakeProbability: tfliteResult.fakeProbability,
             isLiveCamera: isLiveCamera,
             isCameraOriginal: provenance.isCameraOriginal,
             isCapturingAnotherScreen: isCapturingAnotherScreen,
             hasAiGeneratorProvenance: provenance.isAiGenerated,
-            isSocialOrScreenCapture:
-                provenance.sourceApp.contains('TikTok'),
+            isSocialOrScreenCapture: isSocialOrLivestreamVideo,
           );
       final effectiveFake =
           (spatialCheck.isFake || promotedByProvenance) &&
@@ -1362,11 +1380,23 @@ class AIService {
     required List<double> spatialKeyframeFakeProbs,
     double threshold = 0.50,
     double strongSingleFrameThreshold = strongAiOverrideThreshold,
+    bool suppressWeakVideoSpatialOverride = false,
   }) {
     final vProb = videoFakeProbability.clamp(0.0, 1.0);
     if (spatialKeyframeFakeProbs.isEmpty) {
       return (
         isFake: vProb >= threshold,
+        strongSpatialFake: false,
+        effectiveFakeProbability: vProb,
+      );
+    }
+
+    // On screen-recorded TikTok / livestream videos where beauty filters and
+    // H.264 PiP compression trigger high false positives in the 2D image model,
+    // do not let spatial keyframes override a clearly AUTHENTIC video model.
+    if (suppressWeakVideoSpatialOverride && vProb < threshold) {
+      return (
+        isFake: false,
         strongSpatialFake: false,
         effectiveFakeProbability: vProb,
       );

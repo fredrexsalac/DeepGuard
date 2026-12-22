@@ -11,6 +11,7 @@ import 'package:deepfake_flutter_app/models/analysis_framing.dart';
 import 'package:deepfake_flutter_app/models/gradcam_evidence.dart';
 import 'package:deepfake_flutter_app/models/history_entry.dart';
 import 'package:deepfake_flutter_app/models/prediction_result.dart';
+import 'package:deepfake_flutter_app/models/provenance_snapshot.dart';
 import 'package:deepfake_flutter_app/screens/about_screen.dart';
 import 'package:deepfake_flutter_app/screens/result_screen.dart';
 import 'package:deepfake_flutter_app/services/ai_service.dart';
@@ -495,6 +496,27 @@ void main() {
       expect(temporalFake.isFake, isTrue);
       expect(temporalFake.strongSpatialFake, isFalse);
       expect(temporalFake.effectiveFakeProbability, closeTo(0.76, 1e-6));
+
+      // Case 5: Small-PiP livestream HUD where video model is AUTHENTIC (0.15) stays AUTHENTIC,
+      // while main-subject screen-recorded / TikTok A.I. Ads, A.I. Drama, and A.I. Politics
+      // (flag=false) stay at full sensitivity and trigger MANIPULATED via spatial keyframes.
+      final tiktokStreamReal = AIService.evaluateVideoWithSpatialFaceCheck(
+        videoFakeProbability: 0.15,
+        spatialKeyframeFakeProbs: const [0.95, 0.90, 0.59],
+        suppressWeakVideoSpatialOverride: true,
+      );
+      expect(tiktokStreamReal.isFake, isFalse);
+      expect(tiktokStreamReal.strongSpatialFake, isFalse);
+      expect(tiktokStreamReal.effectiveFakeProbability, closeTo(0.15, 1e-6));
+
+      final screenRecordedAiDrama = AIService.evaluateVideoWithSpatialFaceCheck(
+        videoFakeProbability: 0.35,
+        spatialKeyframeFakeProbs: const [0.88, 0.82, 0.79],
+        suppressWeakVideoSpatialOverride: false,
+      );
+      expect(screenRecordedAiDrama.isFake, isTrue);
+      expect(screenRecordedAiDrama.strongSpatialFake, isTrue);
+      expect(screenRecordedAiDrama.effectiveFakeProbability, closeTo(0.88, 1e-6));
     });
 
     test('shouldDemoteAiToReal keeps strong A.I. faces MANIPULATED on social/screen-recording files', () {
@@ -558,5 +580,47 @@ void main() {
       final camReport = await MediaProvenanceService().analyzeFile(camMp4.path);
       expect(camReport.isCameraOriginal, isTrue);
     });
+  });
+
+  testWidgets('ResultScreen displays provenance category answer when MANIPULATED',
+      (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: DeepGuardTheme.darkTheme,
+        home: ResultScreen(
+          result: PredictionResult(
+            id: 'manip-prov-1',
+            filePath: sampleImg.path,
+            mediaType: MediaType.image,
+            status: PredictionStatus.completed,
+            result: DetectionResult.manipulated,
+            confidence: 0.92,
+          ),
+          filePath: sampleImg.path,
+          isHistory: true,
+          historyProvenance: const ProvenanceSnapshot(
+            sourceApp: 'Grok / Aurora (xAI)',
+            category: 'Generative AI',
+            isAiGenerated: true,
+            isCameraOriginal: false,
+            generatorModel: 'Grok / Aurora generative model (xAI)',
+            generatorFamily: 'Diffusion / Autoregressive',
+          ),
+          onAnalyzeAnother: () {},
+          onGoHome: () {},
+        ),
+      ),
+    );
+    await tester.pump();
+
+    await tester.ensureVisible(find.text('Origin & Digital Provenance'));
+    await tester.pump();
+    expect(find.text('Origin & Digital Provenance'), findsOneWidget);
+    expect(find.text('Category: MANIPULATED — Generative AI'), findsOneWidget);
+    expect(
+      find.textContaining('Confirmed A.I. / synthetic content'),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
   });
 }

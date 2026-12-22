@@ -716,7 +716,13 @@ class MediaProvenanceService {
             'screenrecording',
             'screen_recording',
             'screen-recording',
+            'screenrecorder',
+            'screen_recorder',
+            'screen-recorder',
             'screen record',
+            'svid_',
+            'xrecorder',
+            'mobizen',
             'livestream',
           ],
           // Generic web/browser download naming (lowest specificity, checked
